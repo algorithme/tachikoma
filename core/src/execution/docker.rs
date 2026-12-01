@@ -1,6 +1,5 @@
 use std::{collections::HashMap, time::Duration};
 
-use axum::http::Uri;
 use bollard::{
     API_DEFAULT_VERSION, Docker,
     errors::Error,
@@ -8,7 +7,7 @@ use bollard::{
         ContainerCreateBody, ContainerInspectResponse, HostConfig, HostConfigCgroupnsModeEnum,
         HostConfigLogConfig, ImageInspect, RestartPolicy, RestartPolicyNameEnum,
     },
-    query_parameters::CreateImageOptionsBuilder,
+    query_parameters::{CreateImageOptionsBuilder, InspectImageOptions},
 };
 use futures_util::TryStreamExt;
 use tokio::time::timeout;
@@ -74,25 +73,6 @@ async fn prepare_with_client(
                 Error::RequestTimeoutError => DockerPreflightError::TimedOut("connection"),
                 _ => DockerPreflightError::DaemonUnavailable,
             })?;
-        let version = docker.client_version();
-        let prefix = format!("/v{}.{}", version.major_version, version.minor_version);
-        // Bollard 0.21.1's URL join discards its negotiated API path prefix.
-        // Preserve the local transport URI and restore that prefix on the wire.
-        let docker = docker.with_request_modifier(move |mut request| {
-            let mut parts = request.uri().clone().into_parts();
-            let path = parts
-                .path_and_query
-                .as_ref()
-                .map_or("/", |path| path.as_str());
-            parts.path_and_query = Some(
-                format!("{prefix}{path}")
-                    .parse()
-                    .expect("an API version prefix preserves a valid request path"),
-            );
-            *request.uri_mut() =
-                Uri::from_parts(parts).expect("the transport URI remains valid after prefixing");
-            request
-        });
         let info = docker.info().await.map_err(|error| match error {
             Error::RequestTimeoutError => DockerPreflightError::TimedOut("connection"),
             Error::DockerResponseServerError {
@@ -129,7 +109,12 @@ async fn ensure_image_available(
     request_timeout: Duration,
     pull_timeout: Duration,
 ) -> Result<(), DockerPreflightError> {
-    match timeout(request_timeout, docker.inspect_image(image.reference())).await {
+    match timeout(
+        request_timeout,
+        docker.inspect_image(image.reference(), None::<InspectImageOptions>),
+    )
+    .await
+    {
         Ok(Ok(inspection)) => return validate_image(&inspection, image, architecture),
         Ok(Err(Error::DockerResponseServerError {
             status_code: 404, ..
@@ -163,13 +148,16 @@ async fn ensure_image_available(
     .await
     .map_err(|_| DockerPreflightError::TimedOut("image download"))??;
 
-    let inspection = timeout(request_timeout, docker.inspect_image(image.reference()))
-        .await
-        .map_err(|_| DockerPreflightError::TimedOut("image inspection"))?
-        .map_err(|error| match error {
-            Error::RequestTimeoutError => DockerPreflightError::TimedOut("image inspection"),
-            _ => DockerPreflightError::ImageInspectionFailed,
-        })?;
+    let inspection = timeout(
+        request_timeout,
+        docker.inspect_image(image.reference(), None::<InspectImageOptions>),
+    )
+    .await
+    .map_err(|_| DockerPreflightError::TimedOut("image inspection"))?
+    .map_err(|error| match error {
+        Error::RequestTimeoutError => DockerPreflightError::TimedOut("image inspection"),
+        _ => DockerPreflightError::ImageInspectionFailed,
+    })?;
     validate_image(&inspection, image, architecture)
 }
 

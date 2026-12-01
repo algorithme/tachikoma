@@ -592,6 +592,9 @@ mod fixtures {
         }
     }
 
+    // Like a real daemon (API >= 1.42), declare the stream framing on upgrades.
+    const SWITCHING_PROTOCOLS: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\r\n";
+
     async fn serve(mut stream: UnixStream, script: Arc<StdMutex<Script>>) {
         let mut received = Vec::new();
         let header_end = loop {
@@ -623,7 +626,14 @@ mod fixtures {
             .unwrap()
             .split_whitespace()
             .nth(1)
-            .unwrap()
+            .unwrap();
+        let version = bollard::API_DEFAULT_VERSION;
+        let path = path
+            .strip_prefix(&format!(
+                "/v{}.{}",
+                version.major_version, version.minor_version
+            ))
+            .expect("requests carry the pinned API version prefix")
             .to_owned();
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let response = {
@@ -669,7 +679,7 @@ mod fixtures {
                 let _ = stream.write_all(message.as_bytes()).await;
             }
             Response::Keeper => {
-                stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n").await.unwrap();
+                stream.write_all(SWITCHING_PROTOCOLS).await.unwrap();
                 let mut heartbeats = Vec::new();
                 let _ = stream.read_to_end(&mut heartbeats).await;
                 assert!(heartbeats.iter().all(|byte| *byte == b'H'));
@@ -679,7 +689,7 @@ mod fixtures {
                 after,
                 stall,
             } => {
-                stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n").await.unwrap();
+                stream.write_all(SWITCHING_PROTOCOLS).await.unwrap();
                 for (kind, bytes) in before {
                     frame(&mut stream, kind, &bytes).await;
                 }
