@@ -293,6 +293,9 @@ pub(super) mod runtime {
         pub(crate) const IMAGE_PULL: Duration = Duration::from_secs(600);
         pub(crate) const HEARTBEAT: Duration = Duration::from_secs(5);
         pub(crate) const KEEPER_LEASE: Duration = Duration::from_secs(60);
+        /// Age after which an unstarted owned container cannot be a live preparation:
+        /// the `REQUEST` preparation bound plus host/daemon clock-skew tolerance.
+        pub(crate) const ORPHAN_GRACE: Duration = Duration::from_secs(60);
         pub(crate) const SOURCE: usize = 64 * 1024;
         pub(crate) const OUTPUT: usize = 64 * 1024;
         pub(crate) const READINESS: usize = 2048;

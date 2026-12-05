@@ -362,7 +362,7 @@ async fn docker_keeper_eof_and_lease_expiry() {
             client: checked.client.clone(),
             image: checked.image.reference().into(),
             name: format!("tachikoma-python-{}", Uuid::new_v4()),
-            creation_attempted: false,
+            creation_attempted: None,
             container_id: None,
             state,
         };
@@ -437,7 +437,7 @@ async fn docker_missing_kernel_controls_reject_readiness() {
             client: checked.client.clone(),
             image: checked.image.reference().into(),
             name,
-            creation_attempted: true,
+            creation_attempted: Some(Instant::now()),
             container_id: Some(created.id),
             state,
         };
@@ -1089,17 +1089,78 @@ mod fixtures {
 
     #[tokio::test]
     async fn reconciliation_preserves_live_sessions_and_unrelated_containers() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let owned = json!({OWNER_LABEL: OWNER_VALUE});
         let daemon = Fixture::new([
             Response::Json(200, json!([
-                {"Id": "stopped-owned", "State": "exited", "Labels": {OWNER_LABEL: OWNER_VALUE}},
-                {"Id": "live-owned", "State": "running", "Labels": {OWNER_LABEL: OWNER_VALUE}},
+                {"Id": "stopped-owned", "State": "exited", "Labels": owned},
+                {"Id": "live-owned", "State": "running", "Labels": owned},
+                {"Id": "dead-owned", "State": "dead", "Labels": owned},
+                {"Id": "stale-created", "State": "created", "Created": now - 3600, "Labels": owned},
+                {"Id": "fresh-created", "State": "created", "Created": now, "Labels": owned},
+                {"Id": "future-created", "State": "created", "Created": now + 3600, "Labels": owned},
+                {"Id": "untimed-created", "State": "created", "Labels": owned},
+                {"Id": "zero-created", "State": "created", "Created": 0, "Labels": owned},
+                {"Id": "foreign-created", "State": "created", "Created": now - 3600, "Labels": {"other": "owner"}},
                 {"Id": "unrelated", "State": "exited", "Labels": {"other": "owner"}}
-            ])), Response::Json(204, Value::Null),
-        ]).await;
+            ])),
+            Response::Json(204, Value::Null),
+            Response::Json(204, Value::Null),
+            Response::Json(204, Value::Null),
+        ])
+        .await;
         reconcile(&daemon.checked().client).await.unwrap();
         let script = daemon.script.lock().unwrap();
-        assert_eq!(script.calls.len(), 2);
-        assert!(script.calls[1].0.starts_with("/containers/stopped-owned?"));
-        assert!(script.calls[1].0.contains("force=false"));
+        assert_eq!(script.calls.len(), 4);
+        assert!(script.calls[0].0.contains("all=true"));
+        assert!(script.calls[0].0.contains("io.tachikoma.execution"));
+        for (call, id) in
+            script.calls[1..]
+                .iter()
+                .zip(["stopped-owned", "dead-owned", "stale-created"])
+        {
+            assert!(call.0.starts_with(&format!("/containers/{id}?")));
+            assert!(call.0.contains("force=false"));
+        }
+    }
+
+    fn orphan_session(daemon: &Fixture, attempted: Instant) -> Session {
+        let (state, _) = watch::channel(Lifecycle::Quarantined);
+        Session {
+            client: daemon.checked().client,
+            image: String::new(),
+            name: "tachikoma-python-orphan".into(),
+            container_id: None,
+            creation_attempted: Some(attempted),
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_releases_after_grace_on_name_lookup_404() {
+        let daemon = Fixture::new([Response::Json(404, json!({"message": "absent"}))]).await;
+        let attempted = Instant::now()
+            .checked_sub(ExecutionPolicy::ORPHAN_GRACE)
+            .unwrap();
+        orphan_session(&daemon, attempted).remove().await.unwrap();
+        let script = daemon.script.lock().unwrap();
+        assert_eq!(script.calls.len(), 1);
+        assert!(
+            script.calls[0]
+                .0
+                .starts_with("/containers/tachikoma-python-orphan/json")
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_keeps_retrying_a_recent_name_lookup_404() {
+        let daemon = Fixture::new([Response::Json(404, json!({"message": "absent"}))]).await;
+        assert_eq!(
+            orphan_session(&daemon, Instant::now()).remove().await,
+            Err(lost(ExecutionOutcome::CleanupFailed))
+        );
     }
 }
