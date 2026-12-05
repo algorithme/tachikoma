@@ -132,6 +132,7 @@ reviewed thread creation and checks the `clone3` fallback before readiness.
 | Preparation / individual Docker request | Five seconds |
 | Image pull | Ten minutes |
 | Keeper heartbeat / lease | Five seconds / 60 seconds |
+| Orphan grace for never-started containers | 60 seconds |
 
 An **inode** is a filesystem entry. The mount root also uses one inode.
 Generated source cannot change these limits. Missing controls stop preparation.
@@ -152,19 +153,26 @@ uncertain transport outcomes quarantine the session. Core removes its container
 and never replays source. A later explicit call can create an empty session after
 removal succeeds. `close()` cancels owned work and permanently closes the runtime.
 
-Cleanup retains admission until Docker confirms removal or explicitly rejects
-creation (HTTP 400/404/409). Failed cleanup keeps retrying under supervisor ownership
+Cleanup retains admission until Docker confirms removal, explicitly rejects
+creation (HTTP 400/404/409) or, for a create without a returned ID, the grace
+rule below applies. Failed cleanup keeps retrying under supervisor ownership
 and reports a safe error to waiting callers. Ownership-verified IDs are retained
 across retries; a deletion 404 for that ID confirms removal. An uncertain create
-followed only by a name-lookup 404 retains its reservation. Reconciliation removes
-exited/dead owned containers and preserves live or unrelated containers. A started
-keeper exits on input closure or lease expiry. Runtime diagnostics contain safe
-metadata only.
+followed by a name-lookup 404 retains its reservation until the attempt is 60
+seconds old; after that, any late-landing container is an orphan for
+reconciliation, so the 404 releases it. Each `AgentRuntime::create` reconciles
+first: it removes exited/dead owned containers and never-started (`created`)
+owned containers whose Docker creation time is at least 60 seconds old. Younger,
+future-dated or untimed `created` containers, live containers and unrelated
+containers are preserved. A started keeper exits on input closure or lease
+expiry. Runtime diagnostics contain safe metadata only.
 
-shortcut: A core crash between container creation and startup can leave an owned
-`created` container behind: its keeper never ran, and reconciliation skips it.
-Coordinated recovery that preserves other live runtimes' preparations is required
-before the first agent-tool integration, including other processes if supported.
+The `created` age uses the daemon's timestamp against host time. A Docker VM
+clock more than about 55 seconds behind the host can make a concurrent
+preparation fail with a setup error while the skew lasts; it does not leak
+containers or reservations. An orphan left by a crash is reclaimed by the first
+runtime creation after it is 60 seconds old; a VM clock ahead of the host delays
+that by the skew.
 
 Run the checks from the repository root:
 

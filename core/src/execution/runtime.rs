@@ -5,7 +5,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, OnceLock},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bollard::{
@@ -25,7 +25,7 @@ use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -231,7 +231,7 @@ impl ExecutionSupervisor {
             image: docker.image.reference().to_owned(),
             name: format!("tachikoma-python-{generation}"),
             container_id: None,
-            creation_attempted: false,
+            creation_attempted: None,
             state,
         };
         let supervisor = Arc::clone(self);
@@ -249,7 +249,8 @@ impl ExecutionSupervisor {
                 let _ = ready.send(Err(result.err().unwrap_or(ExecutionError::SetupFailure)));
             }
             // This task remains supervisor-owned after handle/request cancellation.
-            // An ambiguous create followed by 404 is NOT proof of removal.
+            // An ambiguous create followed by 404 is NOT proof of removal until
+            // ORPHAN_GRACE has passed since the attempt (see Session::remove).
             loop {
                 if session.remove().await.is_ok() {
                     supervisor.tasks.lock().unwrap().remove(&generation);
@@ -289,7 +290,8 @@ struct Session {
     image: String,
     name: String,
     container_id: Option<String>,
-    creation_attempted: bool,
+    /// When creation was last requested; `None` once Docker explicitly rejected it.
+    creation_attempted: Option<Instant>,
     state: watch::Sender<Lifecycle>,
 }
 
@@ -359,7 +361,7 @@ impl Session {
         &mut self,
     ) -> Result<(AttachContainerResults, PreparedWorker), ExecutionError> {
         let body = container_config(&self.image, &self.name);
-        self.creation_attempted = true;
+        self.creation_attempted = Some(Instant::now());
         let response = match timeout(
             ExecutionPolicy::REQUEST,
             self.client.create_container(
@@ -378,7 +380,7 @@ impl Session {
                 status_code: 400 | 404 | 409,
                 ..
             })) => {
-                self.creation_attempted = false;
+                self.creation_attempted = None;
                 Err(ExecutionError::SetupFailure)
             }
             _ => Err(ExecutionError::SetupFailure),
@@ -495,17 +497,30 @@ impl Session {
     }
 
     async fn remove(&mut self) -> Result<(), ExecutionError> {
-        if !self.creation_attempted {
+        let Some(attempted) = self.creation_attempted else {
             return Ok(());
-        }
+        };
         let id = match &self.container_id {
             Some(id) => id.clone(),
             None => {
                 // A timed-out create has no returned ID. Confirm ownership before
                 // deleting by immutable ID; a name alone can identify another owner.
-                let inspected = request(self.client.inspect_container(&self.name, None))
-                    .await
-                    .map_err(|_| lost(ExecutionOutcome::CleanupFailed))?;
+                let inspected = match timeout(
+                    ExecutionPolicy::REQUEST,
+                    self.client.inspect_container(&self.name, None),
+                )
+                .await
+                {
+                    Ok(Ok(inspected)) => inspected,
+                    // Past the grace, a late-landing create is a stale `created`
+                    // orphan that reconcile() reclaims, so absence is final.
+                    Ok(Err(DockerError::DockerResponseServerError {
+                        status_code: 404, ..
+                    })) if attempted.elapsed() >= ExecutionPolicy::ORPHAN_GRACE => {
+                        return Ok(());
+                    }
+                    _ => return Err(lost(ExecutionOutcome::CleanupFailed)),
+                };
                 let labels = inspected
                     .config
                     .and_then(|config| config.labels)
@@ -672,21 +687,34 @@ async fn reconcile(docker: &Docker) -> Result<(), ExecutionError> {
         )),
     )
     .await?;
+    // Daemon `Created` against host time: a daemon clock behind the host overstates age.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok());
+    let grace = ExecutionPolicy::ORPHAN_GRACE.as_secs() as i64;
     for container in containers {
         let Some(id) = container.id else {
             continue;
         };
-        if !matches!(
-            container.state,
-            Some(ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD)
-        ) || !container
-            .labels
-            .as_ref()
-            .is_some_and(|labels| labels.get(OWNER_LABEL).is_some_and(|v| v == OWNER_VALUE))
+        let reclaimable = match container.state {
+            Some(ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD) => true,
+            // Never started: only stale once no owner can still be preparing it.
+            Some(ContainerSummaryStateEnum::CREATED) => match (now, container.created) {
+                (Some(now), Some(created)) if created > 0 => now.saturating_sub(created) >= grace,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !reclaimable
+            || !container
+                .labels
+                .as_ref()
+                .is_some_and(|labels| labels.get(OWNER_LABEL).is_some_and(|v| v == OWNER_VALUE))
         {
             continue;
         }
-        // force=false protects a container that became live since listing.
+        // force=false keeps a container that started since listing (409).
         let removed = timeout(
             ExecutionPolicy::REQUEST,
             docker.remove_container(
