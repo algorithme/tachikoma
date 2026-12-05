@@ -89,14 +89,20 @@ replacement preparation. Runtime failures quarantine the session and trigger
 container removal. Source is never replayed. A later explicit request can create
 an empty session after removal succeeds. The supervisor retains admission during
 uncertain cleanup, including after callers drop. The keeper exits on input closure
-or a 60-second heartbeat lease expiry. Stopped-container reconciliation preserves
-live sessions and unrelated containers.
+or a 60-second heartbeat lease expiry. Reconciliation removes stopped owned
+containers and preserves live sessions and unrelated containers.
 
-shortcut: A crash between creation and startup can leave an owned `created`
-container behind; neither a keeper lease nor the exited/dead reconciliation sweep
-cleans it up. Before the first agent-tool integration, a coordinated recovery fix
-must reclaim these orphans while preserving active preparations, including other
-processes if supported. This remains a required implementation gate.
+On 2026-12-05, the orphan gate for unstarted containers was resolved. A crash
+between creation and startup leaves an owned `created` container that no keeper
+lease or auto-removal reclaims. Reconciliation now also removes owned `created`
+containers whose Docker creation time is at least 60 seconds old. Preparation is
+bounded to five seconds, so no live runtime in any process can still own one; the
+rest of the grace tolerates clock skew. An ID-less cleanup releases its reservation
+on a name-lookup 404 after the same grace, leaving any late-landing container to
+reconciliation. Residual limit: the age compares the daemon's timestamp with host
+time, so a Docker VM clock more than about 55 seconds behind the host can make a
+concurrent preparation fail with a setup error, and a clock ahead of the host
+delays reclamation by the skew. Neither leaks containers or reservations. See the [plan](../plans/reclaim-orphaned-created-containers.md).
 
 Socket fixtures test transport, readiness gates, output limits, cancellation,
 uncertain creation, cleanup reservations and ownership. All nine live tests passed
