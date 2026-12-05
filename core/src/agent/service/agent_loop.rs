@@ -9,8 +9,8 @@ use tracing::Instrument;
 use crate::{
     agent::{AgentError, AgentOutcome, configurable_agent::RegisteredTool},
     llm::{
-        ConversationHistory, LLMChat, LLMMessage, LLMRequest, ToolArguments, ToolDefinition,
-        ToolError, ToolResult,
+        ContentPart, ConversationHistory, LLMChat, LLMError, LLMMessage, LLMRequest, ToolArguments,
+        ToolDefinition, ToolError, ToolResult, UserContent,
     },
 };
 
@@ -37,9 +37,9 @@ impl AgentLoop {
     pub(crate) async fn run<L: LLMChat>(
         &self,
         context: RunContext<'_, L>,
-        input: &str,
+        input: UserContent,
     ) -> Result<AgentOutcome, AgentError> {
-        if input.trim().is_empty() {
+        if input.is_empty() {
             tracing::warn!("Agent invocation rejected: empty input");
             return Err(AgentError::InvalidInput);
         }
@@ -49,12 +49,31 @@ impl AgentLoop {
             history_messages = context.history.len(),
             "Agent invocation started"
         );
-        tracing::debug!(
-            target: "tachikoma_core::agent::content",
-            system_prompt = ?context.system_prompt,
-            user_input = ?input,
-            "Agent prompt"
-        );
+        if tracing::enabled!(target: "tachikoma_core::agent::content", tracing::Level::DEBUG) {
+            // Image metadata only: bytes and base64 never reach logs.
+            let text: Vec<&str> = input
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text(text) => Some(text.as_str()),
+                    ContentPart::Image(_) => None,
+                })
+                .collect();
+            let media_types: Vec<_> = input
+                .images()
+                .map(|image| image.media_type().mime())
+                .collect();
+            let image_bytes: Vec<_> = input.images().map(|image| image.data().len()).collect();
+            tracing::debug!(
+                target: "tachikoma_core::agent::content",
+                system_prompt = ?context.system_prompt,
+                user_input = ?text.join("\n"),
+                image_count = media_types.len(),
+                image_media_types = ?media_types,
+                image_bytes = ?image_bytes,
+                "Agent prompt"
+            );
+        }
         for (index, tool) in context.definitions.iter().enumerate() {
             tracing::debug!(
                 target: "tachikoma_core::agent::content",
@@ -66,7 +85,7 @@ impl AgentLoop {
                 "Available tool"
             );
         }
-        context.history.push(LLMMessage::User(input.to_owned()));
+        context.history.push(LLMMessage::User(input));
         for turn in 1..=context.max_turns {
             tracing::info!(turn, "Requesting model response");
             let model_started = Instant::now();
@@ -86,6 +105,16 @@ impl AgentLoop {
                         elapsed_ms = model_started.elapsed().as_millis(),
                         "Model request failed"
                     );
+                    // Deterministic local rejections of this input: keeping it would
+                    // make every later invocation on this conversation fail the same way.
+                    if turn == 1
+                        && matches!(
+                            error,
+                            LLMError::UnsupportedImageInput | LLMError::ImageTooLarge
+                        )
+                    {
+                        context.history.pop();
+                    }
                     return Err(error.into());
                 }
             };

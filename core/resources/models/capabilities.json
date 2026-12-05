@@ -1,0 +1,20 @@
+{
+  "anthropic": {
+    "default": { "input": ["text", "image"], "output": ["text"] },
+    "models": {}
+  },
+  "openai": {
+    "default": { "input": ["text"], "output": ["text"] },
+    "models": {
+      "gpt-6.2-astra": { "input": ["text", "image"], "output": ["text"] },
+      "gpt-6.2-sol": { "input": ["text", "image"], "output": ["text"] },
+      "gpt-6.1-terra": { "input": ["text", "image"], "output": ["text"] },
+      "gpt-6-luna": { "input": ["text", "image"], "output": ["text"] },
+      "gpt-5.6": { "input": ["text", "image"], "output": ["text"] },
+      "gpt-5.6-sol": { "input": ["text", "image"], "output": ["text"] },
+      "gpt-5.5": { "input": ["text", "image"], "output": ["text"] },
+      "gpt-5.5-2026-04-23": { "input": ["text", "image"], "output": ["text"] },
+      "gpt-5": { "input": ["text", "image"], "output": ["text"] }
+    }
+  }
+}

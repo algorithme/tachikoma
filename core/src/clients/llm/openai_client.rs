@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use crate::{
     auth::OpenAISubscription,
     common::config::{OpenAIConfig, RetryConfig},
     llm::{
-        AssistantReplay, LLMChat, LLMError, LLMMessage, LLMRequest, LLMResponse,
-        MAX_RESPONSE_BYTES, ToolArguments, ToolCall, ToolSchemaMode, http_client,
-        request_with_retry,
+        AssistantReplay, ContentPart, LLMChat, LLMError, LLMMessage, LLMRequest, LLMResponse,
+        MAX_RESPONSE_BYTES, ModelCapabilities, ToolArguments, ToolCall, ToolSchemaMode,
+        UserContent, capabilities::ModelProvider, http_client, request_with_retry,
+        require_model_support,
     },
 };
 
@@ -35,9 +37,17 @@ pub struct OpenAIChat {
     retry: RetryConfig,
     endpoint: String,
     tool_schema_mode: ToolSchemaMode,
+    capabilities: ModelCapabilities,
 }
 
 impl OpenAIChat {
+    /// Replace the bundled model capability file, e.g. with one loaded by
+    /// [`ModelCapabilities::from_file`].
+    pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
     /// Select automatic, disabled, or explicitly required provider-side schema constraints.
     pub fn with_tool_schema_mode(mut self, mode: ToolSchemaMode) -> Self {
         self.tool_schema_mode = mode;
@@ -75,6 +85,7 @@ impl OpenAIChat {
             retry,
             endpoint: "https://api.openai.com/v1/responses".into(),
             tool_schema_mode: ToolSchemaMode::Auto,
+            capabilities: ModelCapabilities::bundled(),
         })
     }
 }
@@ -87,6 +98,12 @@ impl LLMChat for OpenAIChat {
         let model = self.config.model.as_deref().ok_or(LLMError::Configuration(
             "Set TACHIKOMA_OPENAI_MODEL to a model available to your selected account, then restart core.",
         ))?;
+        require_model_support(
+            &self.capabilities,
+            ModelProvider::OpenAI,
+            model,
+            request.messages,
+        )?;
         let namespace = matches!(self.authentication, OpenAIAuthentication::Subscription(_))
             .then_some(TOOL_NAMESPACE);
         let body = request_body(model, request, self.tool_schema_mode, namespace)?;
@@ -133,7 +150,9 @@ fn request_body(
     let mut input = Vec::new();
     for message in request.messages {
         match message {
-            LLMMessage::User(text) => input.push(json!({"role": "user", "content": text})),
+            LLMMessage::User(content) => {
+                input.push(json!({"role": "user", "content": user_content(content)}));
+            }
             LLMMessage::Assistant(AssistantReplay::OpenAI(items)) => {
                 input.extend(items.iter().cloned());
             }
@@ -209,6 +228,31 @@ fn request_body(
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
     Ok(body)
+}
+
+/// Single-text content keeps the plain-string form; otherwise parts in caller
+/// order, without blank text parts.
+fn user_content(content: &UserContent) -> Value {
+    if let Some(text) = content.as_single_text() {
+        return json!(text);
+    }
+    content
+        .parts
+        .iter()
+        .filter(|part| !matches!(part, ContentPart::Text(text) if text.trim().is_empty()))
+        .map(|part| match part {
+            ContentPart::Text(text) => json!({"type": "input_text", "text": text}),
+            ContentPart::Image(image) => json!({
+                "type": "input_image",
+                "image_url": format!(
+                    "data:{};base64,{}",
+                    image.media_type().mime(),
+                    STANDARD.encode(image.data())
+                ),
+                "detail": "auto",
+            }),
+        })
+        .collect()
 }
 
 async fn read_response(
@@ -847,6 +891,123 @@ mod tests {
             );
             assert_eq!(response.into_text(), Err(LLMError::InvalidResponse));
         }
+    }
+
+    fn png() -> crate::llm::ImageInput {
+        crate::llm::ImageInput::from_bytes(b"\x89PNG\r\n\x1a\nimage".to_vec()).unwrap()
+    }
+
+    #[test]
+    fn mixed_user_content_is_encoded_as_ordered_input_parts() {
+        let content = UserContent::from(vec![
+            ContentPart::Text("Image 1:".into()),
+            ContentPart::Image(png()),
+            ContentPart::Text(" ".into()),
+            ContentPart::Text("What is this?".into()),
+        ]);
+        let body = request_body(
+            "test-model",
+            LLMRequest {
+                system_prompt: "",
+                messages: &[LLMMessage::User(content)],
+                tools: &[],
+            },
+            ToolSchemaMode::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({"model":"test-model", "store":false, "stream":true, "input":[{
+                "role":"user", "content":[
+                    {"type":"input_text", "text":"Image 1:"},
+                    {"type":"input_image", "image_url":"data:image/png;base64,iVBORw0KGgppbWFnZQ==", "detail":"auto"},
+                    {"type":"input_text", "text":"What is this?"},
+                ]
+            }]})
+        );
+    }
+
+    #[tokio::test]
+    async fn image_in_earlier_history_fails_before_any_request_to_a_text_only_model() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
+        let app = Router::new().route(
+            "/responses",
+            post(move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { completed("unexpected") }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = OpenAIChat::with_api_key(
+            OpenAIConfig {
+                model: Some("text-only-model".into()),
+                preferred_auth: None,
+                api_key: Some(SecretString::new("fake-test-key").unwrap()),
+            },
+            retry_config(),
+        )
+        .unwrap();
+        provider.endpoint = format!("http://{address}/responses");
+        let history = [
+            LLMMessage::User(vec![ContentPart::Image(png())].into()),
+            LLMMessage::Assistant(AssistantReplay::OpenAI(vec![])),
+            LLMMessage::User("And now?".into()),
+        ];
+        let result = provider
+            .complete(LLMRequest {
+                system_prompt: "",
+                messages: &history,
+                tools: &[],
+            })
+            .await;
+        server.abort();
+        assert_eq!(result, Err(LLMError::UnsupportedImageInput));
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn model_without_text_output_fails_before_any_request() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
+        let app = Router::new().route(
+            "/responses",
+            post(move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { completed("unexpected") }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let image_output = ModelCapabilities::parse(
+            r#"{"anthropic": {"default": {"input": ["text"], "output": ["text"]}, "models": {}},
+                "openai": {"default": {"input": ["text"], "output": ["image"]}, "models": {}}}"#,
+        )
+        .unwrap();
+        let mut provider = OpenAIChat::with_api_key(
+            OpenAIConfig {
+                model: Some("image-model".into()),
+                preferred_auth: None,
+                api_key: Some(SecretString::new("fake-test-key").unwrap()),
+            },
+            retry_config(),
+        )
+        .unwrap()
+        .with_model_capabilities(image_output);
+        provider.endpoint = format!("http://{address}/responses");
+        let result = provider.invoke("Draw a cat").await;
+        server.abort();
+        assert_eq!(
+            result,
+            Err(LLMError::Configuration(
+                "The selected model is not configured for text input and output, which core requires."
+            ))
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

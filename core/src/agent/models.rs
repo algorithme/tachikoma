@@ -58,7 +58,7 @@ impl fmt::Display for AgentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Configuration(message) => f.write_str(message),
-            Self::InvalidInput => f.write_str("The agent input must contain text."),
+            Self::InvalidInput => f.write_str("The agent input must contain text or an image."),
             Self::Provider(error) => error.fmt(f),
             Self::TurnLimitExceeded => f.write_str(
                 "The agent reached its model-turn limit without a successful final tool.",

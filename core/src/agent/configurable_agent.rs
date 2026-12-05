@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::llm::{ConversationHistory, LLMChat, LLMMessage, ToolDefinition};
+use crate::llm::{ConversationHistory, LLMChat, LLMMessage, ToolDefinition, UserContent};
 
 use super::{
     AgentConfig, AgentError, AgentOutcome,
@@ -112,7 +112,11 @@ impl<L: LLMChat> ConfigurableAgent<L> {
     }
 
     /// Exclusive access serializes invocations for this conversation.
-    pub async fn invoke(&mut self, input: &str) -> Result<AgentOutcome, AgentError> {
+    /// Accepts text (`&str`/`String`) or [`UserContent`] with images.
+    pub async fn invoke(
+        &mut self,
+        input: impl Into<UserContent>,
+    ) -> Result<AgentOutcome, AgentError> {
         self.agent_loop
             .run(
                 RunContext {
@@ -124,7 +128,7 @@ impl<L: LLMChat> ConfigurableAgent<L> {
                     max_turns: self.max_turns,
                     history: &mut self.history,
                 },
-                input,
+                input.into(),
             )
             .await
     }
