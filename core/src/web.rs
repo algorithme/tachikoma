@@ -177,6 +177,7 @@ async fn invoke(
     if request.prompt.trim().is_empty() {
         return llm_error(LLMError::InvalidPrompt);
     }
+    let capabilities = || state.config.capabilities.clone();
     let result = match request.connection {
         Connection::OpenaiApiKey => {
             match OpenAIChat::new(
@@ -184,7 +185,11 @@ async fn invoke(
                 OpenAIAuthentication::ApiKey,
                 state.config.retry,
             ) {
-                Ok(chat) => chat.invoke(&request.prompt).await,
+                Ok(chat) => {
+                    chat.with_model_capabilities(capabilities())
+                        .invoke(&request.prompt)
+                        .await
+                }
                 Err(error) => Err(error),
             }
         }
@@ -200,13 +205,21 @@ async fn invoke(
                 OpenAIAuthentication::Subscription(subscription),
                 state.config.retry,
             ) {
-                Ok(chat) => chat.invoke(&request.prompt).await,
+                Ok(chat) => {
+                    chat.with_model_capabilities(capabilities())
+                        .invoke(&request.prompt)
+                        .await
+                }
                 Err(error) => Err(error),
             }
         }
         Connection::AnthropicApiKey => {
             match AnthropicChat::new(state.config.anthropic.clone(), state.config.retry) {
-                Ok(chat) => chat.invoke(&request.prompt).await,
+                Ok(chat) => {
+                    chat.with_model_capabilities(capabilities())
+                        .invoke(&request.prompt)
+                        .await
+                }
                 Err(error) => Err(error),
             }
         }
@@ -301,32 +314,44 @@ fn error(status: StatusCode, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::config::{AnthropicConfig, OpenAIConfig, SecretString};
+    use crate::{
+        common::config::{AnthropicConfig, OpenAIConfig, RetryConfig, SecretString},
+        llm::ModelCapabilities,
+    };
     use axum::{
         body::{Body, to_bytes},
         http::Request,
     };
+    use std::time::Duration;
     use tower::ServiceExt;
 
-    fn app(with_keys: bool) -> Router {
-        router(Arc::new(AppState {
-            config: LLMProviderConfig {
-                preferred_provider: None,
-                retry: Default::default(),
-                openai: OpenAIConfig {
-                    model: None,
-                    preferred_auth: None,
-                    api_key: with_keys
-                        .then(|| SecretString::new("private-openai-test-key").unwrap()),
-                },
-                anthropic: AnthropicConfig {
-                    model: None,
-                    max_tokens: 1024,
-                    workspace_id: None,
-                    api_key: with_keys
-                        .then(|| SecretString::new("private-anthropic-test-key").unwrap()),
-                },
+    fn provider_config(with_keys: bool) -> LLMProviderConfig {
+        LLMProviderConfig {
+            preferred_provider: None,
+            retry: Default::default(),
+            capabilities: ModelCapabilities::bundled(),
+            openai: OpenAIConfig {
+                model: None,
+                preferred_auth: None,
+                api_key: with_keys.then(|| SecretString::new("private-openai-test-key").unwrap()),
             },
+            anthropic: AnthropicConfig {
+                model: None,
+                max_tokens: 1024,
+                workspace_id: None,
+                api_key: with_keys
+                    .then(|| SecretString::new("private-anthropic-test-key").unwrap()),
+            },
+        }
+    }
+
+    fn app(with_keys: bool) -> Router {
+        app_with(provider_config(with_keys))
+    }
+
+    fn app_with(config: LLMProviderConfig) -> Router {
+        router(Arc::new(AppState {
+            config,
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
             csrf_token: "test-csrf".into(),
@@ -449,5 +474,53 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], "/?login=failed");
+    }
+
+    #[tokio::test]
+    async fn configured_capabilities_reach_every_connection() {
+        let mut config = provider_config(true);
+        config.openai.model = Some("image-model".into());
+        config.anthropic.model = Some("image-model".into());
+        // Bounds any accidental network attempt; the check must fail before one.
+        config.retry = RetryConfig {
+            max_retries: 0,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+            timeout: Duration::from_secs(1),
+        };
+        config.capabilities = ModelCapabilities::parse(
+            r#"{"anthropic": {"default": {"input": ["text"], "output": ["image"]}, "models": {}},
+                "openai": {"default": {"input": ["text"], "output": ["image"]}, "models": {}}}"#,
+        )
+        .unwrap();
+        let app = app_with(config);
+        for connection in ["openai_api_key", "openai_subscription", "anthropic_api_key"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/invoke")
+                        .header("host", "127.0.0.1:3000")
+                        .header("origin", "http://127.0.0.1:3000")
+                        .header("x-csrf-token", "test-csrf")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"connection": connection, "prompt": "Hello"}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{connection}");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                body["error"],
+                "The selected model is not configured for text input and output, which core requires.",
+                "{connection}"
+            );
+        }
     }
 }
