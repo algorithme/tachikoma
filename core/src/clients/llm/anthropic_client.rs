@@ -194,10 +194,13 @@ fn user_content(content: &UserContent) -> Result<Value, LLMError> {
             ContentPart::Text(text) if text.trim().is_empty() => {}
             ContentPart::Text(text) => blocks.push(json!({"type": "text", "text": text})),
             ContentPart::Image(image) => {
-                let data = STANDARD.encode(image.data());
-                if data.len() > MAX_IMAGE_BASE64_BYTES {
+                // Check the encoded size before encoding, so oversized images allocate nothing.
+                if base64::encoded_len(image.data().len(), true)
+                    .is_none_or(|len| len > MAX_IMAGE_BASE64_BYTES)
+                {
                     return Err(LLMError::ImageTooLarge);
                 }
+                let data = STANDARD.encode(image.data());
                 blocks.push(json!({
                     "type": "image",
                     "source": {
