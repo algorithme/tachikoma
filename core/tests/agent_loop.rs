@@ -18,8 +18,8 @@ use tachikoma_core::{
         tool::{Tool, ToolFuture},
     },
     llm::{
-        AssistantReplay, LLMChat, LLMError, LLMMessage, LLMRequest, LLMResponse, ToolArguments,
-        ToolCall, ToolDefinition, ToolError, ToolResult,
+        AssistantReplay, ContentPart, ImageInput, LLMChat, LLMError, LLMMessage, LLMRequest,
+        LLMResponse, ToolArguments, ToolCall, ToolDefinition, ToolError, ToolResult, UserContent,
     },
 };
 use tokio::sync::{Barrier, Notify};
@@ -702,6 +702,46 @@ async fn invalid_configuration_and_blank_input_fail_before_model_calls() {
     assert_eq!(agent.invoke(" \n ").await, Err(AgentError::InvalidInput));
     assert!(agent.history().is_empty());
     assert!(model.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn image_content_reaches_the_model_and_history_and_may_stand_alone() {
+    let image = ImageInput::from_bytes(b"GIF89a....".to_vec()).unwrap();
+    let mixed = UserContent::from(vec![
+        ContentPart::Image(image.clone()),
+        ContentPart::Text("What is in this image?".into()),
+    ]);
+    let image_only = UserContent::from(vec![ContentPart::Image(image)]);
+    let model = ScriptedModel::new([answer("one", "A cat"), answer("two", "A dog")]);
+    let mut agent = agent(model.clone(), config(), vec![]);
+    agent.invoke(mixed.clone()).await.unwrap();
+    agent.invoke(image_only.clone()).await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests[0].history, vec![LLMMessage::User(mixed.clone())]);
+    assert_eq!(
+        requests[1].history.last(),
+        Some(&LLMMessage::User(image_only.clone()))
+    );
+    assert_eq!(agent.history()[0], LLMMessage::User(mixed));
+}
+
+#[tokio::test]
+async fn a_locally_rejected_image_turn_does_not_block_later_invocations() {
+    let image = ImageInput::from_bytes(b"GIF89a....".to_vec()).unwrap();
+    let model = ScriptedModel::new([Err(LLMError::UnsupportedImageInput), answer("one", "Hi")]);
+    let mut agent = agent(model.clone(), config(), vec![]);
+    assert_eq!(
+        agent
+            .invoke(UserContent::from(vec![ContentPart::Image(image)]))
+            .await,
+        Err(AgentError::Provider(LLMError::UnsupportedImageInput))
+    );
+    assert!(agent.history().is_empty());
+    agent.invoke("Hello").await.unwrap();
+    assert_eq!(
+        model.requests.lock().unwrap()[1].history,
+        vec![LLMMessage::User("Hello".into())]
+    );
 }
 
 #[test]

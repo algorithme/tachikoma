@@ -1,16 +1,21 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::common::config::{AnthropicConfig, RetryConfig};
 
 use crate::llm::{
-    AssistantReplay, LLMChat, LLMError, LLMMessage, LLMRequest, LLMResponse, ToolArguments,
-    ToolCall, ToolSchemaMode, http_client, read_limited, request_with_retry,
+    AssistantReplay, ContentPart, LLMChat, LLMError, LLMMessage, LLMRequest, LLMResponse,
+    ModelCapabilities, ToolArguments, ToolCall, ToolSchemaMode, UserContent,
+    capabilities::ModelProvider, http_client, read_limited, request_with_retry,
+    require_model_support,
 };
 
 use super::tool_schema::{ToolProvider, strict_tools};
 
 const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+/// Claude API per-image limit, measured on the base64-encoded data.
+const MAX_IMAGE_BASE64_BYTES: usize = 10_000_000;
 
 /// An Anthropic client; conversation history belongs to the caller.
 pub struct AnthropicChat {
@@ -19,6 +24,7 @@ pub struct AnthropicChat {
     retry: RetryConfig,
     endpoint: String,
     tool_schema_mode: ToolSchemaMode,
+    capabilities: ModelCapabilities,
 }
 
 impl AnthropicChat {
@@ -29,7 +35,15 @@ impl AnthropicChat {
             retry,
             endpoint: MESSAGES_URL.to_owned(),
             tool_schema_mode: ToolSchemaMode::Auto,
+            capabilities: ModelCapabilities::bundled(),
         })
+    }
+
+    /// Replace the bundled model capability file, e.g. with one loaded by
+    /// [`ModelCapabilities::from_file`].
+    pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 
     /// Choose strict tool schemas without changing their definitions. Auto uses
@@ -43,7 +57,6 @@ impl AnthropicChat {
 
 impl LLMChat for AnthropicChat {
     async fn complete(&self, request: LLMRequest<'_>) -> Result<LLMResponse, LLMError> {
-        let messages = encode_messages(request.messages)?;
         let api_key = self
             .config
             .api_key
@@ -58,11 +71,18 @@ impl LLMChat for AnthropicChat {
             .ok_or(LLMError::Configuration(
                 "TACHIKOMA_ANTHROPIC_MODEL is required",
             ))?;
+        require_model_support(
+            &self.capabilities,
+            ModelProvider::Anthropic,
+            model,
+            request.messages,
+        )?;
         if self.config.max_tokens == 0 {
             return Err(LLMError::Configuration(
                 "TACHIKOMA_ANTHROPIC_MAX_TOKENS must be greater than zero",
             ));
         }
+        let messages = encode_messages(request.messages)?;
 
         let mut body = json!({
             "model": model,
@@ -130,7 +150,7 @@ fn encode_messages(history: &[LLMMessage]) -> Result<Vec<Value>, LLMError> {
     let mut messages = Vec::with_capacity(history.len());
     for message in history {
         match message {
-            LLMMessage::User(text) => append_user(&mut messages, json!(text)),
+            LLMMessage::User(content) => append_user(&mut messages, user_content(content)?),
             LLMMessage::Assistant(AssistantReplay::Anthropic(content)) => {
                 messages.push(json!({"role": "assistant", "content": content}));
             }
@@ -162,6 +182,39 @@ fn encode_messages(history: &[LLMMessage]) -> Result<Vec<Value>, LLMError> {
     Ok(messages)
 }
 
+/// Single-text content keeps the plain-string form; otherwise blocks in caller
+/// order. Blank text blocks are dropped because the API rejects them.
+fn user_content(content: &UserContent) -> Result<Value, LLMError> {
+    if let Some(text) = content.as_single_text() {
+        return Ok(json!(text));
+    }
+    let mut blocks = Vec::with_capacity(content.parts.len());
+    for part in &content.parts {
+        match part {
+            ContentPart::Text(text) if text.trim().is_empty() => {}
+            ContentPart::Text(text) => blocks.push(json!({"type": "text", "text": text})),
+            ContentPart::Image(image) => {
+                // Check the encoded size before encoding, so oversized images allocate nothing.
+                if base64::encoded_len(image.data().len(), true)
+                    .is_none_or(|len| len > MAX_IMAGE_BASE64_BYTES)
+                {
+                    return Err(LLMError::ImageTooLarge);
+                }
+                let data = STANDARD.encode(image.data());
+                blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.media_type().mime(),
+                        "data": data,
+                    },
+                }));
+            }
+        }
+    }
+    Ok(Value::Array(blocks))
+}
+
 fn append_user(messages: &mut Vec<Value>, content: Value) {
     let Some(previous) = messages
         .last_mut()
@@ -181,7 +234,7 @@ fn into_user_blocks(content: Value) -> Vec<Value> {
     match content {
         Value::Array(blocks) => blocks,
         Value::String(text) => vec![json!({"type": "text", "text": text})],
-        _ => unreachable!("user content is constructed from text or tool results"),
+        _ => unreachable!("user content is constructed from text, content blocks or tool results"),
     }
 }
 
@@ -383,7 +436,7 @@ mod tests {
             description: "Look up a value".to_owned(),
             input_schema: json!({"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"], "additionalProperties": false}),
         }];
-        let mut history = vec![LLMMessage::User("Find both values.".to_owned())];
+        let mut history = vec![LLMMessage::User("Find both values.".into())];
         let first = chat
             .complete(LLMRequest {
                 system_prompt: "Use the provided tools.",
@@ -411,7 +464,7 @@ mod tests {
                 outcome: Ok(json!({"value": 2})),
             },
         ]));
-        history.push(LLMMessage::User("Continue with these results.".to_owned()));
+        history.push(LLMMessage::User("Continue with these results.".into()));
         let second = chat
             .complete(LLMRequest {
                 system_prompt: "Use the provided tools.",
@@ -660,8 +713,8 @@ mod tests {
     #[test]
     fn consecutive_user_messages_are_merged_without_losing_text() {
         let messages = encode_messages(&[
-            LLMMessage::User("First request.".to_owned()),
-            LLMMessage::User("A correction.".to_owned()),
+            LLMMessage::User("First request.".into()),
+            LLMMessage::User("A correction.".into()),
         ])
         .unwrap();
         assert_eq!(
@@ -675,6 +728,105 @@ mod tests {
             encode_messages(&[LLMMessage::Assistant(AssistantReplay::OpenAI(vec![])),]),
             Err(LLMError::Configuration(_))
         ));
+    }
+
+    fn jpeg() -> crate::llm::ImageInput {
+        crate::llm::ImageInput::from_bytes(vec![0xFF, 0xD8, 0xFF, 0xE0]).unwrap()
+    }
+
+    #[test]
+    fn mixed_user_content_is_encoded_as_ordered_blocks_after_tool_results() {
+        let content = UserContent::from(vec![
+            ContentPart::Image(jpeg()),
+            ContentPart::Text(" ".into()),
+            ContentPart::Text("What is this?".into()),
+        ]);
+        let messages = encode_messages(&[
+            LLMMessage::ToolResults(vec![ToolResult {
+                call_id: "call-one".to_owned(),
+                outcome: Ok(json!(1)),
+            }]),
+            LLMMessage::User(content),
+        ])
+        .unwrap();
+        assert_eq!(
+            messages,
+            vec![json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call-one", "content": "1", "is_error": false},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/4A=="}},
+                {"type": "text", "text": "What is this?"},
+            ]})]
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_or_oversized_images_fail_before_any_request() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
+        let router = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::INTERNAL_SERVER_ERROR }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let text_only = ModelCapabilities::parse(
+            r#"{"anthropic": {"default": {"input": ["text"], "output": ["text"]}, "models": {}},
+                "openai": {"default": {"input": ["text"], "output": ["text"]}, "models": {}}}"#,
+        )
+        .unwrap();
+        let mut chat = AnthropicChat::new(config(), retry_config())
+            .unwrap()
+            .with_model_capabilities(text_only);
+        chat.endpoint = format!("http://{address}/v1/messages");
+        let history = [
+            LLMMessage::User(vec![ContentPart::Image(jpeg())].into()),
+            LLMMessage::Assistant(AssistantReplay::Anthropic(vec![])),
+            LLMMessage::User("And now?".into()),
+        ];
+        let request = || LLMRequest {
+            system_prompt: "",
+            messages: &history,
+            tools: &[],
+        };
+        assert_eq!(
+            chat.complete(request()).await,
+            Err(LLMError::UnsupportedImageInput)
+        );
+
+        // Under the 20 MiB core cap, but over 10 MB once base64-encoded.
+        let mut bytes = vec![0xFF, 0xD8, 0xFF];
+        bytes.resize(7_600_000, 0);
+        let large = crate::llm::ImageInput::from_bytes(bytes).unwrap();
+        let oversized = [LLMMessage::User(vec![ContentPart::Image(large)].into())];
+        // The capability check runs before encoding.
+        assert_eq!(
+            chat.complete(LLMRequest {
+                system_prompt: "",
+                messages: &oversized,
+                tools: &[],
+            })
+            .await,
+            Err(LLMError::UnsupportedImageInput)
+        );
+        let chat = AnthropicChat {
+            capabilities: ModelCapabilities::bundled(),
+            ..chat
+        };
+        assert_eq!(
+            chat.complete(LLMRequest {
+                system_prompt: "",
+                messages: &oversized,
+                tools: &[],
+            })
+            .await,
+            Err(LLMError::ImageTooLarge)
+        );
+        server.abort();
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
     }
 
     #[test]

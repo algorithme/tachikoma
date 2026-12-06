@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use crate::execution::DockerEndpoint;
+use crate::{execution::DockerEndpoint, llm::ModelCapabilities};
 
 pub(crate) struct Config {
     port: u16,
@@ -30,6 +30,8 @@ pub(crate) struct LLMProviderConfig {
     pub(crate) openai: OpenAIConfig,
     pub(crate) anthropic: AnthropicConfig,
     pub(crate) retry: RetryConfig,
+    /// Loaded once at startup and given to every client the server builds.
+    pub(crate) capabilities: ModelCapabilities,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,6 +193,7 @@ impl Config {
                 })?,
         };
         let retry = RetryConfig::from_lookup(&mut lookup)?;
+        let capabilities = parse_capabilities_file(lookup("TACHIKOMA_MODEL_CAPABILITIES_FILE")?)?;
 
         Ok(Self {
             port,
@@ -198,6 +201,7 @@ impl Config {
             llm: LLMProviderConfig {
                 preferred_provider,
                 retry,
+                capabilities,
                 openai: OpenAIConfig {
                     model: parse_optional_text(
                         "TACHIKOMA_OPENAI_MODEL",
@@ -258,6 +262,16 @@ fn parse_optional_text(name: &str, value: Option<String>) -> io::Result<Option<S
     }
 }
 
+/// Unset or empty uses the bundled file; any other value is a path, relative to
+/// the working directory. Errors name the variable but never echo the path.
+fn parse_capabilities_file(value: Option<String>) -> io::Result<ModelCapabilities> {
+    match value.as_deref() {
+        None | Some("") => Ok(ModelCapabilities::bundled()),
+        Some(path) => ModelCapabilities::from_file(path)
+            .map_err(|error| invalid_input(format!("TACHIKOMA_MODEL_CAPABILITIES_FILE: {error}"))),
+    }
+}
+
 fn parse_api_key(name: &str, value: Option<String>) -> io::Result<Option<SecretString>> {
     parse_optional_text(name, value)?
         .map(SecretString::new)
@@ -284,7 +298,9 @@ fn parse_port(value: Option<&str>) -> io::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::{Config, OpenAIAuthMode, ProviderKind, RetryConfig, SecretString, parse_port};
+    use crate::llm::ModelCapabilities;
     use std::{
+        fs,
         io::{self, ErrorKind},
         time::Duration,
     };
@@ -453,6 +469,35 @@ mod tests {
         }
         assert!(SecretString::new("").is_err());
         assert!(SecretString::new("secret\n").is_err());
+    }
+
+    #[test]
+    fn model_capabilities_come_from_the_configured_file_or_the_bundled_one() {
+        const VARIABLE: &str = "TACHIKOMA_MODEL_CAPABILITIES_FILE";
+        for unset in [&[][..], &[(VARIABLE, "")][..]] {
+            assert_eq!(
+                config(unset).unwrap().llm.capabilities,
+                ModelCapabilities::bundled()
+            );
+        }
+
+        let custom = r#"{"anthropic": {"default": {"input": ["text"], "output": ["text"]}, "models": {}},
+            "openai": {"default": {"input": ["text"], "output": ["image"]}, "models": {}}}"#;
+        let file =
+            std::env::temp_dir().join(format!("tachikoma config {}.json", uuid::Uuid::new_v4()));
+        fs::write(&file, custom).unwrap();
+        let loaded = config(&[(VARIABLE, file.to_str().unwrap())]);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(
+            loaded.unwrap().llm.capabilities,
+            ModelCapabilities::parse(custom).unwrap()
+        );
+
+        let missing = file.to_str().unwrap();
+        let error = config(&[(VARIABLE, missing)]).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(VARIABLE));
+        assert!(!error.to_string().contains(missing));
     }
 
     #[test]

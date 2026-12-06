@@ -2,9 +2,11 @@
 
 use std::{fmt, future::Future, time::Duration};
 
+pub mod capabilities;
 pub mod models;
 mod retry;
 
+pub use capabilities::{ModelCapabilities, require_model_support};
 pub use models::*;
 
 pub(super) use retry::request_with_retry;
@@ -16,14 +18,18 @@ pub trait LLMChat: Send + Sync {
     ) -> impl Future<Output = Result<LLMResponse, LLMError>> + Send;
 
     /// Return a completed text response. Each invocation is an independent conversation.
-    fn invoke(&self, prompt: &str) -> impl Future<Output = Result<String, LLMError>> + Send {
+    fn invoke(
+        &self,
+        prompt: impl Into<UserContent> + Send,
+    ) -> impl Future<Output = Result<String, LLMError>> + Send {
+        let prompt = prompt.into();
         async move {
-            if prompt.trim().is_empty() {
+            if prompt.is_empty() {
                 return Err(LLMError::InvalidPrompt);
             }
             self.complete(LLMRequest {
                 system_prompt: "",
-                messages: &[LLMMessage::User(prompt.to_owned())],
+                messages: &[LLMMessage::User(prompt)],
                 tools: &[],
             })
             .await?
@@ -37,6 +43,8 @@ pub trait LLMChat: Send + Sync {
 pub enum LLMError {
     Configuration(&'static str),
     InvalidPrompt,
+    UnsupportedImageInput,
+    ImageTooLarge,
     Authentication(crate::auth::AuthError),
     Transport,
     Timeout,
@@ -52,7 +60,11 @@ impl fmt::Display for LLMError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Configuration(message) => f.write_str(message),
-            Self::InvalidPrompt => f.write_str("The prompt must contain text."),
+            Self::InvalidPrompt => f.write_str("The prompt must contain text or an image."),
+            Self::UnsupportedImageInput => f.write_str(
+                "The selected model is not configured to accept image input. Choose a model listed with image input in the model capability file.",
+            ),
+            Self::ImageTooLarge => f.write_str("An image exceeds the provider's size limit."),
             Self::Authentication(error) => error.fmt(f),
             Self::Transport => f.write_str("Could not complete the provider request."),
             Self::Timeout => f.write_str("The provider request exceeded its time limit."),

@@ -208,7 +208,10 @@ An **invocation** is one user request and all the model turns needed to handle i
 | `AgentOutcome` | `Completed { tool_name, output }` or `Unsatisfactory { text }`. |
 | `AgentError` | Invalid configuration/input, provider failure or exhausted turn limit. |
 | `LLMRequest` / `LLMResponse` | Borrowed prompt/history/tool definitions sent to a client; returned text, tool calls and assistant replay data. |
-| `LLMMessage` | User text, an assistant response, or a batch of tool results. |
+| `LLMMessage` | User content (text and images), an assistant response, or a batch of tool results. |
+| `UserContent` / `ContentPart` | One user turn as ordered `Text` and `Image` parts. `&str` and `String` convert to a single text part. Empty means no non-blank text and no image. |
+| `ImageInput` / `ImageMediaType` | A PNG, JPEG, GIF or WebP image built with `ImageInput::from_bytes`, which detects the format from its bytes and rejects images over 20 MiB (`ImageError`). |
+| `ModelCapabilities` | Which input and output modalities (text, image, audio, video) each model has, from a JSON allowlist file. |
 | `AssistantReplay` | Original provider content retained for the next request, including opaque reasoning data. |
 | `ToolDefinition` / `ToolCall` | A tool's name, description and input schema; one requested call with an ID and arguments. |
 | `ToolSchemaMode` | Whether the provider should constrain tool arguments: `Auto` (default), `Off`, or `Required`. Local validation always runs. |
@@ -479,8 +482,53 @@ parallel calls; a text-only response still yields `Unsatisfactory`. We use nativ
 tool schemas rather than a separate JSON response format, because completion
 requires calling a configured final tool.
 
-The existing `LLMChat::invoke(&self, prompt: &str)` remains a text-only convenience
-method. The web form uses it: each request sends one user prompt with no history or
+### Images in prompts
+
+`ConfigurableAgent::invoke` and `LLMChat::invoke` accept text or a `UserContent`
+of text and image parts. Each client encodes the parts in the caller's order:
+OpenAI as `input_text` and `input_image` (base64 data URL, `detail: "auto"`) and
+Anthropic as `text` and base64 `image` blocks. Single-text content is sent exactly
+as before. Place images before the question; providers recommend that layout, and
+`basic_agent` follows it.
+
+Images are not decoded or resized locally; both providers downscale large images
+themselves. Limits enforced before any request: PNG, JPEG, GIF or WebP detected
+from the bytes, 20 MiB per image in core, and 10 MB of base64 per image for
+Anthropic (`LLMError::ImageTooLarge`). Animated GIFs are not detected: OpenAI
+rejects them and Anthropic uses the first frame.
+
+Model capabilities are an explicit allowlist. Before any network use, each client
+checks the selected model and the whole history against its model capabilities.
+Core requires text input and text output: a model not declared with both returns
+`LLMError::Configuration` ("The selected model is not configured for text input
+and output, which core requires."; HTTP 400 in the web form). A model not declared
+to accept images, given a history with images, returns
+`LLMError::UnsupportedImageInput`; images are never silently dropped. When either
+image error rejects an agent's new input, that input is not kept in the agent's
+history, so later invocations are unaffected. Clients use the bundled
+`resources/models/capabilities.json` (compiled in), or a file loaded at runtime;
+the server reads `TACHIKOMA_MODEL_CAPABILITIES_FILE` (see [Configuration](#configuration)):
+
+```rust,ignore
+let capabilities = ModelCapabilities::from_file("resources/models/capabilities.json")?;
+let client = AnthropicChat::new(config, retry)?.with_model_capabilities(capabilities);
+```
+
+The file lists a provider `default` plus exact model IDs that override it. Each
+entry has non-empty `input` and `output` lists of `text`, `image`, `audio` and
+`video`, the vocabulary of OpenAI's model pages. The file may describe any model,
+including ones core cannot call; the text check happens per request. Unknown
+fields and modalities, symbolic links and non-files are rejected. Anthropic
+documents text and image input and text output for all models, so its default
+allows images. OpenAI defaults to text only. Its listed models were taken from
+OpenAI's model pages on 2026-12-05 (`Input modalities: text, image`, `Output
+modalities: text`). See [ADR 0002](docs/adrs/0002-model-capability-file.md).
+
+shortcut: base64 images are resent with the whole history on every model turn (no
+provider file upload); revisit when agents work with many or large images.
+
+The existing `LLMChat::invoke` remains a stateless convenience method. The web form
+uses it for text only: each request sends one user prompt with no history or
 tools. OpenAI's stream is collected internally; both providers return a completed
 `String`. Interrupted, refused, truncated and empty text-only responses return
 errors. Initial HTTP 429, 503 and 529 rejections can be retried with bounded
@@ -505,7 +553,20 @@ The loop runs locally and sends the task to OpenAI using saved subscription
 authorization; it cannot fall back to API-key billing. Sign in through the setup
 page first if necessary, and stop the server before running the example so only
 one process uses the saved subscription registration. Model selection comes from
-the command argument; this example does not read provider environment settings.
+the command argument.
+
+Choose another connection with `--connection openai_api_key` (reads
+`OPENAI_API_KEY`) or `--connection anthropic_api_key` (reads `ANTHROPIC_API_KEY`;
+`max_tokens` 1024). These are the only environment settings the example reads.
+Attach images with repeatable `--image PATH` flags; they are sent before the task,
+and the task may be omitted. The example loads `resources/models/capabilities.json`,
+so a model not listed with image input fails before any request:
+
+```sh
+cargo run --locked -p tachikoma-core --example basic_agent -- --connection anthropic_api_key --image ~/image.jpg "<claude-model>" "What is in this image?"
+```
+
+Image paths must be regular files; their size is checked before reading.
 
 A successful run might print the following to standard output (wording can vary):
 
@@ -520,7 +581,8 @@ If the model returns without a tool call, the example prints its actual text
 (or `<no text>`) before reporting `Unsatisfactory` and exiting with failure.
 Use `--debug` below to inspect the instructions, advertised tools and response.
 
-To run the provider setup page and its text-only prompt form:
+To run the provider setup page and its prompt form (text only; images are
+available through the library and `basic_agent`):
 
 Configure the models you intend to use, then run from the workspace:
 
@@ -569,7 +631,9 @@ argument schema and final-tool status. It also prints each completed model
 response's text and tool calls with their arguments. This includes answers returned through `answer`, even
 when the model supplies no separate text. Malformed argument JSON is shown as
 `<invalid JSON>` because the adapters do not retain the original malformed text.
-These conversation fields are displayed without redaction.
+These conversation fields are displayed without redaction. Images in user input
+are logged as `image_count`, `image_media_types` and `image_bytes` only, never
+as bytes or base64.
 Each executed tool also logs `Tool input` with its validated JSON arguments and
 `Tool output` with its returned JSON. These events include the invocation ID,
 turn, call index and tool name. Failed executions report `Tool execution failed`
@@ -615,6 +679,7 @@ All application environment reads live in `src/common/config.rs`.
 | `TACHIKOMA_LLM_RETRY_INITIAL_DELAY_MS` | Initial backoff before jitter, in milliseconds | `500` |
 | `TACHIKOMA_LLM_RETRY_MAX_DELAY_MS` | Backoff cap including jitter, in milliseconds | `5000` |
 | `TACHIKOMA_LLM_TIMEOUT_MS` | Overall HTTP deadline across attempts, waits, and response reading, in milliseconds | `120000` |
+| `TACHIKOMA_MODEL_CAPABILITIES_FILE` | Path to a model capability JSON file, relative to the working directory; empty means unset. An invalid file stops startup | Bundled `resources/models/capabilities.json` |
 
 Missing credentials allow setup to load. Invocation requires the selected
 provider's model and credentials. Nonempty malformed configuration is rejected
@@ -646,9 +711,11 @@ retries remain disabled to avoid multiplying attempts.
 - `agent/service/agent_loop.rs`: model/tool rounds, batch rules and completion.
 - `agent/service/{prompt_registry,output_validator_registry}.rs`: prompt snapshots and compiled schema lookup.
 - `agent/tool/`: the `Tool` interface and built-in `AnswerTool`.
-- `resources/`: runtime agent profiles, prompt templates and output schemas loaded explicitly.
+- `resources/`: runtime agent profiles, prompt templates, output schemas and `models/capabilities.json`, loaded explicitly (the capability file is also compiled in as the default).
 - `common/config.rs`: immutable server/provider/Docker configuration and redacted API keys.
-- `llm/mod.rs` and `llm/models.rs`: `LLMChat`, conversation/tool models, safe errors, bounded HTTP reads and client policy.
+- `llm/mod.rs`: `LLMChat`, safe errors, bounded HTTP reads and client policy.
+- `llm/models/`: provider-independent models by domain: `conversation.rs` (messages, request/response), `content.rs` (user content parts), `image.rs` (validated images) and `tools.rs` (tool definitions, calls and results).
+- `llm/capabilities.rs`: model capability file loading, lookup and the text and image fail-fast checks.
 - `llm/retry.rs`: BackON retry policy, `Retry-After` parsing and shared HTTP deadline.
 - `clients/llm/openai_client.rs`: explicit OpenAI authentication choice and Responses SSE parsing.
 - `clients/llm/anthropic_client.rs`: Anthropic message/tool encoding and response parsing.

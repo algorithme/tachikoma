@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use base64::Engine;
 use serde_json::{Value, json};
 use tachikoma_core::{
     agent::{
@@ -13,8 +14,8 @@ use tachikoma_core::{
         tool::{Tool, ToolFuture},
     },
     llm::{
-        AssistantReplay, LLMChat, LLMError, LLMMessage, LLMRequest, LLMResponse, ToolArguments,
-        ToolCall, ToolDefinition, ToolError,
+        AssistantReplay, ContentPart, ImageInput, LLMChat, LLMError, LLMMessage, LLMRequest,
+        LLMResponse, ToolArguments, ToolCall, ToolDefinition, ToolError, UserContent,
     },
 };
 use tracing::instrument::WithSubscriber;
@@ -32,6 +33,21 @@ const ASSISTANT_TEXT: &str = "PRIVATE_ASSISTANT_TEXT_SENTINEL";
 const UNKNOWN_TOOL: &str = "PRIVATE_UNKNOWN_TOOL_NAME_SENTINEL";
 const SCHEMA: &str = "PRIVATE_SCHEMA_DESCRIPTION_SENTINEL";
 const DESCRIPTION: &str = "PRIVATE_TOOL_DESCRIPTION_SENTINEL";
+const IMAGE: &str = "PRIVATE_IMAGE_BYTES_SENTINEL";
+
+fn image_bytes() -> Vec<u8> {
+    [b"\x89PNG\r\n\x1a\n", IMAGE.as_bytes()].concat()
+}
+
+/// Neither the raw image nor any base64 form of it may appear in logs.
+fn assert_no_image_content(logs: &str) {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(image_bytes());
+    assert!(!logs.contains(IMAGE), "Image bytes appeared in logs");
+    assert!(
+        !logs.contains(&encoded[..16]),
+        "Base64 image data appeared in logs"
+    );
+}
 
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
@@ -144,8 +160,12 @@ async fn exercise_agent_with_logs(level: tracing::Level) -> String {
     let mut agent =
         ConfigurableAgent::new(config, model.clone(), &prompts, &validators, vec![lookup]).unwrap();
 
+    let follow_up = UserContent::from(vec![
+        ContentPart::Image(ImageInput::from_bytes(image_bytes()).unwrap()),
+        ContentPart::Text(FOLLOW_UP.into()),
+    ]);
     async {
-        for input in [INPUT, FOLLOW_UP] {
+        for input in [UserContent::from(INPUT), follow_up] {
             assert_eq!(
                 agent.invoke(input).await.unwrap(),
                 AgentOutcome::Completed {
@@ -210,6 +230,8 @@ async fn info_logs_remain_useful_without_disclosing_conversation_or_tool_data() 
             "A private fixture value appeared in logs"
         );
     }
+    assert!(!logs.contains("image_"), "INFO logs exposed image metadata");
+    assert_no_image_content(&logs);
 }
 
 #[tokio::test]
@@ -270,4 +292,16 @@ async fn debug_logs_show_tool_inputs_and_outputs_without_internal_provider_data(
             "DEBUG logs exposed internal data outside the requested content"
         );
     }
+    for metadata in [
+        "image_count=0",
+        "image_count=1",
+        "image_media_types=[\"image/png\"]",
+        &format!("image_bytes=[{}]", image_bytes().len()),
+    ] {
+        assert!(
+            logs.contains(metadata),
+            "Missing image metadata: {metadata}"
+        );
+    }
+    assert_no_image_content(&logs);
 }
