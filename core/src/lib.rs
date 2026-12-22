@@ -41,7 +41,7 @@ pub async fn serve() -> io::Result<()> {
             "Cannot display the unlock code. Start Tachikoma from a private interactive terminal.",
         )
     })?;
-    let app = web::build_router(config.llm, address, bootstrap)?;
+    let app = web::build_router(config.llm, address, bootstrap, None)?;
     println!("Tachikoma core listening on http://{address}/");
     axum::serve(listener, app).await
 }

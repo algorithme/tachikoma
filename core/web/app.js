@@ -3,6 +3,8 @@
 const byId = (id) => document.getElementById(id);
 const connection = byId("connection");
 const allowedConnections = new Set(["openai_api_key", "openai_subscription", "anthropic_api_key"]);
+const pendingSave = "save";
+const pendingDisconnect = "disconnect";
 let settings = null;
 let busy = false;
 let ready = false;
@@ -46,19 +48,55 @@ async function api(path, { bootstrap, body } = {}) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(path, options);
-  if (response.status === 403) {
-    setSession(null);
-    settings = null;
-    throw new Error("Access denied. Enter the current unlock code from the terminal running core.");
-  }
-  let result;
-  try { result = await response.json(); } catch { throw new Error("The local server returned an unexpected response. Reload the page and try again."); }
   if (!response.ok) {
-    const error = new Error(result.error || "The request could not be completed. Reload the page and try again.");
+    const result = response.status === 403 ? null : await response.json().catch(() => null);
+    let detail = "The request could not be completed. Reload the page and try again.";
+    if (response.status === 403) {
+      setSession(null);
+      settings = null;
+      detail = "Access denied. Enter the current unlock code from the terminal running core.";
+    } else if (typeof result?.error === "string" && result.error.trim()) {
+      detail = result.error;
+    }
+    const error = new Error(detail);
     error.status = response.status;
+    error.code = result?.code;
     throw error;
   }
+  const result = await response.json().catch(() => null);
+  if (result === null) throw new Error("The local server returned an unexpected response. Reload the page and try again.");
   return result;
+}
+
+async function loadStatus() {
+  const status = await api("/api/status");
+  const providerValid = (provider) => typeof provider?.api_key_present === "boolean"
+    && (provider.model === null || typeof provider.model === "string");
+  const account = status.openai?.subscription;
+  const problem = status.openai?.subscription_error;
+  const accountValid = account === null
+    ? Boolean(problem)
+    : typeof account?.connected === "boolean" && typeof account.plan_usage_enabled === "boolean"
+      && typeof account.can_disconnect === "boolean"
+      && (account.pending_write == null || [pendingSave, pendingDisconnect].includes(account.pending_write));
+  if (typeof status.csrf_token !== "string" || !status.csrf_token.trim()
+      || !providerValid(status.openai) || !providerValid(status.anthropic)
+      || !accountValid || (problem != null && typeof problem !== "string")) {
+    throw new Error("The local server returned incomplete connection settings. Reload the page and try again.");
+  }
+  return status;
+}
+
+async function reloadSubscription() {
+  // Keep independent API-key settings, but only fresh status can authorize the subscription.
+  settings.openai.subscription = null;
+  settings.openai.subscription_error = "Checking the ChatGPT connection…";
+  render();
+  try { settings = await loadStatus(); }
+  catch (error) {
+    if (!session) return message(error.message, true);
+    settings.openai.subscription_error = "Reload this page to check the connection status.";
+  }
 }
 
 function render() {
@@ -82,7 +120,9 @@ function render() {
   }
 
   const selected = connection.value;
-  let details = "Choose a provider and authentication method to continue.";
+  let details = settings.preferred_provider === "openai" && !settings.openai.preferred_auth
+    ? "Choose an OpenAI authentication method to continue. Select ChatGPT subscription or API key."
+    : "Choose a provider and authentication method to continue.";
   let billing = "Your prompt is sent only when you press Invoke.";
   if (selected === "openai_api_key" || selected === "anthropic_api_key") {
     const openai = selected === "openai_api_key";
@@ -99,16 +139,22 @@ function render() {
     const account = settings.openai.subscription;
     const lines = [];
     billing = "Uses your ChatGPT plan allowance. Manage limits and any additional usage in ChatGPT settings. This connection never switches to API-key billing automatically.";
-    byId("disconnect").hidden = !account?.connected;
-    byId("login").textContent = account?.connected ? "Review ChatGPT authorization" : "Continue with ChatGPT";
+    const removing = account?.pending_write === pendingDisconnect;
+    byId("disconnect").hidden = !account?.can_disconnect;
+    byId("disconnect").textContent = removing ? "Retry Disconnect" : "Disconnect";
+    byId("login").hidden = removing;
+    byId("login").textContent = account?.pending_write === pendingSave ? "Retry ChatGPT sign-in"
+      : account?.connected ? "Review ChatGPT authorization" : "Continue with ChatGPT";
     if (settings.openai.subscription_error) lines.push(settings.openai.subscription_error);
+    else if (account?.pending_write) lines.push("Subscription changes are unsaved. Unlock the credential store and retry.");
     else if (!account?.connected) lines.push("Continue with ChatGPT to connect your subscription.");
     else if (!account.plan_usage_enabled) lines.push("Connected, but plan usage is not authorized. Review ChatGPT authorization to enable it.");
     else lines.push(`Connected${account.email ? ` as ${account.email}` : ""}.`);
     if (!settings.openai.model) lines.push("Set TACHIKOMA_OPENAI_MODEL to a model available to your account, then restart core and reload this page.");
     else lines.push(`Model: ${settings.openai.model}`);
     details = lines.join(" ");
-    ready = Boolean(account?.connected && account.plan_usage_enabled && settings.openai.model);
+    ready = Boolean(account?.connected && account.plan_usage_enabled && settings.openai.model
+      && !account.pending_write && !settings.openai.subscription_error);
   }
   byId("billing").textContent = billing;
   byId("configuration").textContent = details;
@@ -134,15 +180,11 @@ byId("prompt-form").addEventListener("submit", async (event) => {
     byId("response-section").hidden = false;
     message("Response received.");
   } catch (error) {
-    if (error.status === 401 && connection.value === "openai_subscription") {
-      try { settings = await api("/api/status"); }
-      catch (statusError) {
-        if (!session) return message(statusError.message, true);
-        settings.openai.subscription = null;
-        settings.openai.subscription_error = "Reload this page to check the connection status.";
-      }
-    }
     message(error.message, true);
+    const storeUnavailable = error.status === 503 && error.code === "credential_store_unavailable";
+    if (connection.value === "openai_subscription" && (error.status === 401 || storeUnavailable)) {
+      await reloadSubscription();
+    }
   } finally { busy = false; render(); }
 });
 
@@ -157,24 +199,25 @@ byId("login").addEventListener("click", async () => {
     const destination = new URL(result.url);
     if (destination.protocol !== "https:" || destination.hostname !== "auth.openai.com") throw new Error("The sign-in destination could not be verified.");
     window.location.assign(destination.href);
-  } catch (error) { message(error.message, true); busy = false; render(); }
+  } catch (error) {
+    message(error.message, true);
+    if (error.status === 503) await reloadSubscription();
+    busy = false;
+    render();
+  }
 });
 
 byId("disconnect").addEventListener("click", async () => {
   if (busy || !settings) return;
   busy = true;
   render();
-  let notice = "Disconnected from the ChatGPT subscription.";
-  let failed = false;
-  try { await api("/api/openai/disconnect", { body: {} }); }
-  catch (error) { notice = error.message; failed = true; }
-  if (session) {
-    try { settings = await api("/api/status"); }
-    catch (error) { notice = session ? notice + " Reload this page to check the connection status." : error.message; failed = true; }
-  }
+  try {
+    await api("/api/openai/disconnect", { body: {} });
+    message("Disconnected from the ChatGPT subscription.");
+  } catch (error) { message(error.message, true); }
+  if (session) await reloadSubscription();
   busy = false;
   render();
-  message(notice, failed);
 });
 
 byId("unlock-form").addEventListener("submit", (event) => {
@@ -183,6 +226,19 @@ byId("unlock-form").addEventListener("submit", (event) => {
   byId("bootstrap").value = "";
   if (!busy && !settings && bootstrap) return initialize(bootstrap);
 });
+
+function initialConnection() {
+  if (loginResult) return "openai_subscription";
+  if (allowedConnections.has(settings.preferred_connection)) return settings.preferred_connection;
+  let saved;
+  try { saved = localStorage.getItem("tachikoma.connection"); } catch { /* Storage is optional. */ }
+  if (!allowedConnections.has(saved)) return "";
+  const provider = settings.preferred_provider;
+  const auth = settings.openai.preferred_auth;
+  if (provider && !saved.startsWith(`${provider}_`)) return "";
+  if (auth && saved.startsWith("openai_") && saved !== `openai_${auth}`) return "";
+  return saved;
+}
 
 async function initialize(bootstrap) {
   busy = true;
@@ -193,12 +249,8 @@ async function initialize(bootstrap) {
       const result = await api("/api/session", { bootstrap });
       setSession(result.session);
     }
-    settings = await api("/api/status");
-    let saved;
-    try { saved = localStorage.getItem("tachikoma.connection"); } catch { /* Storage is optional. */ }
-    const preferred = settings.preferred_connection || saved;
-    if (allowedConnections.has(preferred)) connection.value = preferred;
-    if (loginResult) connection.value = "openai_subscription";
+    settings = await loadStatus();
+    connection.value = initialConnection();
     if (loginResult === "complete") message("ChatGPT sign-in completed. Check your connection below before invoking.");
     if (loginResult === "failed") message("ChatGPT sign-in was not completed. Try connecting again.", true);
     loginResult = null;

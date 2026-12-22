@@ -62,7 +62,23 @@ impl Default for Endpoints {
 struct AuthState {
     saved: SavedAuth,
     pending: Option<PendingLogin>,
-    dirty: bool,
+    pending_write: Option<PendingWrite>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingWrite {
+    Save,
+    Disconnect { revocation: Result<(), AuthError> },
+}
+
+// Only the action needed for recovery belongs in browser status.
+impl Serialize for PendingWrite {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Save => "save",
+            Self::Disconnect { .. } => "disconnect",
+        })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -94,6 +110,15 @@ struct Tokens {
 }
 
 impl Tokens {
+    // Status and acquisition must agree when a grant can no longer be renewed.
+    fn needs_refresh(&self) -> Result<bool, AuthError> {
+        let needs_refresh = self.expires_at <= unix_time()?.saturating_add(60);
+        if needs_refresh && self.refresh_token.is_none() {
+            return Err(AuthError::SignInRequired);
+        }
+        Ok(needs_refresh)
+    }
+
     fn plan_usage_enabled(&self) -> bool {
         ["chatgpt.tokens.use.direct", "resource.invoke"]
             .iter()
@@ -117,8 +142,10 @@ struct PendingLogin {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SubscriptionStatus {
     pub(crate) connected: bool,
+    pub(crate) can_disconnect: bool,
     pub(crate) plan_usage_enabled: bool,
     pub(crate) email: Option<String>,
+    pub(crate) pending_write: Option<PendingWrite>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +181,7 @@ impl std::error::Error for AuthError {}
 
 #[cfg(test)]
 #[derive(Default)]
-struct MemoryStore {
+pub(crate) struct MemoryStore {
     state: OnceCell<Arc<Mutex<AuthState>>>,
     value: std::sync::Mutex<Option<String>>,
     fail_writes: std::sync::atomic::AtomicBool,
@@ -233,7 +260,7 @@ impl OpenAISubscription {
                 registration: None,
             },
             pending: None,
-            dirty: false,
+            pending_write: None,
         }));
         Self {
             inner: Arc::new(Inner {
@@ -297,7 +324,7 @@ impl OpenAISubscription {
                 Ok(Arc::new(Mutex::new(AuthState {
                     saved,
                     pending: None,
-                    dirty: false,
+                    pending_write: None,
                 })))
             })
             .await?
@@ -316,10 +343,15 @@ impl OpenAISubscription {
         let state = self.inner.state.lock().await;
         let registration = state.saved.registration.as_ref();
         let tokens = registration.and_then(|r| r.tokens.as_ref());
+        let usable = tokens.filter(|tokens| tokens.needs_refresh().is_ok());
         SubscriptionStatus {
-            connected: tokens.is_some(),
-            plan_usage_enabled: tokens.is_some_and(Tokens::plan_usage_enabled),
+            connected: usable.is_some(),
+            can_disconnect: tokens.is_some()
+                || matches!(state.pending_write, Some(PendingWrite::Disconnect { .. })),
+            plan_usage_enabled: state.pending_write.is_none()
+                && usable.is_some_and(Tokens::plan_usage_enabled),
             email: registration.and_then(|r| r.email.clone()),
+            pending_write: state.pending_write,
         }
     }
 
@@ -343,8 +375,7 @@ impl OpenAISubscription {
             return Err(AuthError::InvalidCallback);
         }
         // Persist the stable host ID before the first browser redirect.
-        self.inner.store.write(&state.saved).await?;
-        state.dirty = false;
+        self.persist(&mut state).await?;
         let registration = state.saved.registration.as_ref();
         let pending = PendingLogin {
             state: random_secret(),
@@ -488,7 +519,7 @@ impl OpenAISubscription {
 
     async fn access_token_inner(&self) -> Result<String, AuthError> {
         let mut state = self.inner.state.lock().await;
-        if state.dirty {
+        if state.pending_write.is_some() {
             self.persist(&mut state).await?;
         }
         let registration = state
@@ -503,11 +534,8 @@ impl OpenAISubscription {
         if !tokens.plan_usage_enabled() {
             return Err(AuthError::PermissionDenied);
         }
-        if tokens.expires_at > unix_time()?.saturating_add(60) {
+        if !tokens.needs_refresh()? {
             return Ok(tokens.access_token.clone());
-        }
-        if tokens.refresh_token.is_none() {
-            return Err(AuthError::SignInRequired);
         }
         // Obtain verification keys before consuming a rotating refresh token.
         // A temporary discovery outage must leave the old session retryable.
@@ -583,31 +611,34 @@ impl OpenAISubscription {
     async fn disconnect_inner(&self) -> Result<(), AuthError> {
         let mut state = self.inner.state.lock().await;
         state.pending = None;
-        let revocation = if let Some(registration) = &state.saved.registration {
-            if let Some(refresh) = registration
-                .tokens
-                .as_ref()
-                .and_then(|t| t.refresh_token.as_deref())
-            {
-                self.revoke(&registration.client_id, refresh).await
-            } else {
-                Ok(())
-            }
+        let revocation = if let Some(PendingWrite::Disconnect { revocation }) = state.pending_write
+        {
+            revocation
+        } else if let Some(registration) = &mut state.saved.registration
+            && let Some(refresh) = registration.tokens.take().and_then(|t| t.refresh_token)
+        {
+            self.revoke(&registration.client_id, &refresh).await
         } else {
             Ok(())
         };
-        if let Some(registration) = state.saved.registration.as_mut() {
-            registration.tokens = None;
-        }
         // Retain the host, issued client ID and verified identity for reauthorization.
-        self.persist(&mut state).await?;
+        self.write(&mut state, PendingWrite::Disconnect { revocation })
+            .await?;
         revocation
     }
 
     async fn persist(&self, state: &mut AuthState) -> Result<(), AuthError> {
-        state.dirty = true;
+        // Only Disconnect can finish removal and report the original revocation result.
+        if matches!(state.pending_write, Some(PendingWrite::Disconnect { .. })) {
+            return Err(AuthError::StorageUnavailable);
+        }
+        self.write(state, PendingWrite::Save).await
+    }
+
+    async fn write(&self, state: &mut AuthState, operation: PendingWrite) -> Result<(), AuthError> {
+        state.pending_write = Some(operation);
         self.inner.store.write(&state.saved).await?;
-        state.dirty = false;
+        state.pending_write = None;
         Ok(())
     }
 
@@ -1039,13 +1070,15 @@ jrO5NqXRRuF6G6Lqsiju11g=
         pub(crate) model_auth: Vec<String>,
         pub(crate) message_auth: Vec<String>,
         exchange_error: bool,
-        refresh_error: Option<(StatusCode, String)>,
+        pub(crate) access_only_expires_in: Option<u64>,
+        pub(crate) refresh_error: Option<(StatusCode, String)>,
         refresh_gate: Option<Arc<RefreshGate>>,
         refresh_id_token: bool,
         omit_replacement: bool,
         jwks_unavailable: bool,
-        limited_scope: bool,
-        pub(crate) revoked: bool,
+        pub(crate) limited_scope: bool,
+        pub(crate) fail_revocation: bool,
+        pub(crate) revocations: Vec<String>,
     }
 
     #[derive(Default)]
@@ -1110,6 +1143,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
         State(data): State<Arc<Mutex<MockData>>>,
         body: Bytes,
     ) -> (StatusCode, Json<Value>) {
+        const LIMITED_SCOPE: &str = "openid profile email offline_access";
         let mut data = data.lock().await;
         if data.record_grant(&body).await {
             if let Some((status, error)) = &data.refresh_error {
@@ -1126,6 +1160,9 @@ jrO5NqXRRuF6G6Lqsiju11g=
             if data.refresh_id_token {
                 response["id_token"] = json!(sign(&claims(&data.nonce, &data.subject)));
             }
+            if data.limited_scope {
+                response["scope"] = json!(LIMITED_SCOPE);
+            }
             return (StatusCode::OK, Json(response));
         }
         if data.exchange_error {
@@ -1135,17 +1172,21 @@ jrO5NqXRRuF6G6Lqsiju11g=
             );
         }
         let scope = if data.limited_scope {
-            "openid profile email offline_access"
+            LIMITED_SCOPE
         } else {
             SCOPES
         };
-        (
-            StatusCode::OK,
-            Json(
-                json!({"access_token": "first-access", "refresh_token": "first-refresh",
-            "id_token": sign(&claims(&data.nonce, &data.subject)), "token_type": "Bearer", "expires_in": 3600, "scope": scope}),
-            ),
-        )
+        let mut response = json!({
+            "access_token": "first-access",
+            "id_token": sign(&claims(&data.nonce, &data.subject)),
+            "token_type": "Bearer",
+            "expires_in": data.access_only_expires_in.unwrap_or(3600),
+            "scope": scope,
+        });
+        if data.access_only_expires_in.is_none() {
+            response["refresh_token"] = json!("first-refresh");
+        }
+        (StatusCode::OK, Json(response))
     }
 
     impl MockOAuth {
@@ -1214,8 +1255,13 @@ jrO5NqXRRuF6G6Lqsiju11g=
                             let form = form_pairs(&body);
                             assert_eq!(form["token_type_hint"], "refresh_token");
                             assert_eq!(form["client_id"], "oaiapp_test");
-                            data.lock().await.revoked = true;
-                            StatusCode::OK
+                            let mut data = data.lock().await;
+                            data.revocations.push(form["token"].clone());
+                            if data.fail_revocation {
+                                StatusCode::BAD_REQUEST
+                            } else {
+                                StatusCode::OK
+                            }
                         },
                     ),
                 )
@@ -1278,6 +1324,33 @@ jrO5NqXRRuF6G6Lqsiju11g=
             self.auth.inner.state.lock().await.pending.is_some()
         }
 
+        pub(crate) async fn pending_verifier(&self) -> String {
+            let state = self.auth.inner.state.lock().await;
+            state.pending.as_ref().unwrap().verifier.clone()
+        }
+
+        pub(crate) async fn saved_login_secrets(&self) -> Vec<String> {
+            let saved = self.auth.inner.store.read().await.unwrap();
+            let Some(registration) = saved.and_then(|record| record.registration) else {
+                return Vec::new();
+            };
+            let Some(tokens) = registration.tokens else {
+                return Vec::new();
+            };
+            let payload = tokens.id_token.split('.').nth(1).unwrap();
+            let mut secrets = vec![
+                payload.to_owned(),
+                String::from_utf8(URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap(),
+                tokens.id_token,
+                tokens.access_token,
+                tokens.nonce,
+                registration.subject.unwrap(),
+                registration.email.unwrap(),
+            ];
+            secrets.extend(tokens.refresh_token);
+            secrets
+        }
+
         pub(crate) async fn expire_login(&self) {
             self.auth
                 .inner
@@ -1290,7 +1363,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
                 .created_at = Instant::now() - LOGIN_LIFETIME;
         }
 
-        async fn expire(&self) {
+        pub(crate) async fn expire(&self) {
             self.auth
                 .inner
                 .state
@@ -1312,11 +1385,15 @@ jrO5NqXRRuF6G6Lqsiju11g=
             MemoryStore::seeded(&self.auth.inner.state.lock().await.saved)
         }
 
-        fn store(&self) -> &Arc<MemoryStore> {
+        pub(crate) fn store(&self) -> &Arc<MemoryStore> {
             let CredentialStore::Memory(store) = &self.auth.inner.store else {
                 unreachable!()
             };
             store
+        }
+
+        pub(crate) fn fail_writes(&self, fail: bool) {
+            self.store().fail_writes.store(fail, Ordering::SeqCst);
         }
 
         async fn restore(&self, store: &Arc<MemoryStore>) -> Result<OpenAISubscription, AuthError> {
@@ -1349,11 +1426,11 @@ jrO5NqXRRuF6G6Lqsiju11g=
             .with_test_endpoint(format!("{}/responses", self.base))
         }
 
-        async fn fail_writes_during_refresh(
+        pub(crate) async fn fail_writes_during_refresh<T>(
             &self,
-            auth: &OpenAISubscription,
             store: &MemoryStore,
-        ) -> Result<String, AuthError> {
+            request: impl Future<Output = T>,
+        ) -> T {
             let gate = Arc::new(RefreshGate::default());
             self.data.lock().await.refresh_gate = Some(gate.clone());
             let outage = async {
@@ -1364,7 +1441,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
                 store.fail_writes.store(true, Ordering::SeqCst);
                 gate.release.notify_one();
             };
-            let (result, ()) = tokio::join!(auth.access_token(), outage);
+            let (result, ()) = tokio::join!(request, outage);
             self.data.lock().await.refresh_gate = None;
             result
         }
@@ -1440,7 +1517,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
             Err(AuthError::InvalidCallback)
         );
         mock.auth.disconnect().await.unwrap();
-        assert!(mock.data.lock().await.revoked);
+        assert_eq!(mock.data.lock().await.revocations, ["first-refresh"]);
         assert!(!mock.auth.status().await.connected);
         let returning = mock.begin().await;
         assert_eq!(returning["client_id"], "oaiapp_test");
@@ -1595,6 +1672,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
                 Some("rotated-refresh")
             );
             let fresh = mock.restart_from(&store).await;
+            assert_eq!(fresh.status().await.pending_write, None);
             assert_eq!(fresh.access_token().await.unwrap(), "refreshed-access");
             let data = mock.data.lock().await;
             assert_eq!(data.forms.len(), 2); // One sign-in, one rotation.
@@ -1632,12 +1710,191 @@ jrO5NqXRRuF6G6Lqsiju11g=
         let two = mock.restore(&other).await.unwrap();
         assert_eq!(one.access_token().await.unwrap(), "refreshed-access");
         one.disconnect().await.unwrap();
+        assert_eq!(mock.data.lock().await.revocations, ["rotated-refresh"]);
         assert_eq!(two.access_token().await.unwrap(), "other-access");
         assert_eq!(
             other.saved_tokens().refresh_token.as_deref(),
             Some("other-refresh")
         );
         assert_eq!(mock.data.lock().await.forms.len(), 2);
+    }
+
+    async fn assert_unsaved_grant(auth: &OpenAISubscription) {
+        let status = auth.status().await;
+        assert!(status.connected);
+        assert!(!status.plan_usage_enabled);
+        assert_eq!(status.pending_write, Some(PendingWrite::Save));
+    }
+
+    #[tokio::test]
+    async fn failed_registration_write_reuses_the_issued_client_before_exchange() {
+        let mock = MockOAuth::new().await;
+        let initial = mock.begin().await;
+        mock.fail_writes(true);
+        assert_eq!(
+            mock.auth
+                .complete_login("code", &initial["state"], Some("oaiapp_test"))
+                .await,
+            Err(AuthError::StorageUnavailable)
+        );
+        assert!(mock.data.lock().await.forms.is_empty());
+        assert!(mock.store().saved().registration.is_none());
+        assert_eq!(
+            mock.auth.status().await.pending_write,
+            Some(PendingWrite::Save)
+        );
+        mock.fail_writes(false);
+        let retry = mock.begin().await;
+        assert_eq!(retry["client_id"], "oaiapp_test");
+        assert_eq!(retry["ext_agent_host_id"], initial["ext_agent_host_id"]);
+        assert_eq!(
+            mock.store().saved().registration.unwrap().client_id,
+            "oaiapp_test"
+        );
+        assert_eq!(mock.auth.status().await.pending_write, None);
+        mock.auth
+            .complete_login("retry", &retry["state"], None)
+            .await
+            .unwrap();
+        assert!(mock.auth.status().await.plan_usage_enabled);
+    }
+
+    #[tokio::test]
+    async fn failed_login_save_blocks_usage_and_retains_the_previous_durable_grant() {
+        let mock = MockOAuth::new().await;
+        mock.data.lock().await.limited_scope = true;
+        let original = mock.login().await;
+        mock.data.lock().await.limited_scope = false;
+        let attempt = mock.begin().await;
+        mock.fail_writes(true);
+        assert_eq!(
+            mock.auth
+                .complete_login("new", &attempt["state"], None)
+                .await,
+            Err(AuthError::StorageUnavailable)
+        );
+        assert_unsaved_grant(&mock.auth).await;
+        assert_eq!(
+            mock.auth.access_token().await,
+            Err(AuthError::StorageUnavailable)
+        );
+        assert_eq!(mock.store().saved_tokens().nonce, original["nonce"]);
+        let previous = mock.restart_from(mock.store()).await;
+        assert_eq!(
+            previous.access_token().await,
+            Err(AuthError::PermissionDenied)
+        );
+
+        mock.fail_writes(false);
+        assert_unsaved_grant(&mock.auth).await;
+        let retry = mock.begin().await;
+        assert_eq!(retry["client_id"], "oaiapp_test");
+        assert_eq!(retry["ext_agent_host_id"], original["ext_agent_host_id"]);
+        assert_eq!(mock.store().saved_tokens().nonce, attempt["nonce"]);
+        mock.auth
+            .complete_login("retry", &retry["state"], None)
+            .await
+            .unwrap();
+        assert_eq!(mock.store().saved_tokens().nonce, retry["nonce"]);
+        assert_eq!(mock.auth.status().await.pending_write, None);
+        let restored = mock.restart_from(mock.store()).await;
+        assert!(restored.status().await.plan_usage_enabled);
+        assert_eq!(restored.access_token().await.unwrap(), "first-access");
+    }
+
+    #[tokio::test]
+    async fn disconnect_retries_only_local_removal_and_retains_the_revocation_result() {
+        for fail_revocation in [false, true] {
+            let mock = MockOAuth::new().await;
+            let original = mock.login().await;
+            let peer = mock.restore(mock.store()).await.unwrap();
+            mock.data.lock().await.fail_revocation = fail_revocation;
+            mock.fail_writes(true);
+            for handle in [&mock.auth, &peer] {
+                assert_eq!(
+                    handle.disconnect().await,
+                    Err(AuthError::StorageUnavailable)
+                );
+                let status = handle.status().await;
+                assert!(!status.connected && !status.plan_usage_enabled);
+                assert!(matches!(
+                    status.pending_write,
+                    Some(PendingWrite::Disconnect { .. })
+                ));
+                assert_eq!(mock.store().saved_tokens().nonce, original["nonce"]);
+                assert!(
+                    mock.restart_from(mock.store())
+                        .await
+                        .status()
+                        .await
+                        .connected
+                );
+            }
+            mock.fail_writes(false);
+            assert_eq!(
+                peer.access_token().await,
+                Err(AuthError::StorageUnavailable)
+            );
+            assert_eq!(
+                peer.begin_login(&original["redirect_uri"]).await,
+                Err(AuthError::StorageUnavailable)
+            );
+            assert!(!mock.has_pending_login().await);
+            assert_eq!(mock.store().saved_tokens().nonce, original["nonce"]);
+            let expected = if fail_revocation {
+                Err(AuthError::RemoteRevocationUnconfirmed)
+            } else {
+                Ok(())
+            };
+            assert_eq!(mock.auth.disconnect().await, expected);
+            assert_eq!(peer.status().await.pending_write, None);
+            assert_eq!(mock.data.lock().await.revocations, ["first-refresh"]);
+            let saved = mock.store().saved();
+            assert_eq!(saved.host_id, original["ext_agent_host_id"]);
+            let registration = saved.registration.unwrap();
+            assert!(registration.tokens.is_none());
+            assert_eq!(registration.client_id, "oaiapp_test");
+            assert_eq!(registration.subject.as_deref(), Some("account"));
+            let restored = mock.restart_from(mock.store()).await;
+            assert_eq!(restored.access_token().await, Err(AuthError::NotConnected));
+            assert_eq!(
+                restored.status().await.email.as_deref(),
+                Some("person@example.test")
+            );
+            assert_eq!(mock.begin().await["client_id"], "oaiapp_test");
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_nonrenewable_grant_can_be_removed_without_another_sign_in() {
+        let mock = MockOAuth::new().await;
+        mock.data.lock().await.access_only_expires_in = Some(30);
+        let login = mock.login().await;
+        mock.fail_writes(true);
+        assert_eq!(
+            mock.auth.disconnect().await,
+            Err(AuthError::StorageUnavailable)
+        );
+        assert_eq!(mock.store().saved_tokens().nonce, login["nonce"]);
+
+        // A restart loses the pending operation, but the store still has the grant.
+        let store = MemoryStore::seeded(&mock.store().saved());
+        let restored = mock.restore(&store).await.unwrap();
+        let status = restored.status().await;
+        assert_eq!(status.pending_write, None);
+        assert!(!status.connected && !status.plan_usage_enabled);
+        assert!(status.can_disconnect);
+        restored.disconnect().await.unwrap();
+        let registration = store.saved().registration.unwrap();
+        assert!(registration.tokens.is_none());
+        assert_eq!(registration.client_id, "oaiapp_test");
+        assert_eq!(registration.subject.as_deref(), Some("account"));
+        let restarted = mock.restart_from(&store).await;
+        assert!(!restarted.status().await.can_disconnect);
+        assert_eq!(restarted.access_token().await, Err(AuthError::NotConnected));
+        let data = mock.data.lock().await;
+        assert_eq!(data.forms.len(), 1);
+        assert!(data.revocations.is_empty());
     }
 
     #[tokio::test]
@@ -1651,13 +1908,14 @@ jrO5NqXRRuF6G6Lqsiju11g=
             Err(AuthError::StorageUnavailable)
         );
         assert_eq!(mock.data.lock().await.forms.len(), 1); // Sign-in only.
-        assert!(first.status().await.connected);
+        assert_unsaved_grant(&first).await;
         assert_eq!(
             store.saved_tokens().refresh_token.as_deref(),
             Some("first-refresh")
         );
         store.fail_writes.store(false, Ordering::SeqCst);
         assert_eq!(first.access_token().await.unwrap(), "refreshed-access");
+        assert!(first.status().await.plan_usage_enabled);
         assert_eq!(mock.data.lock().await.forms.len(), 2);
     }
 
@@ -1667,18 +1925,21 @@ jrO5NqXRRuF6G6Lqsiju11g=
         let store = mock.expired_store().await;
         let first = mock.restore(&store).await.unwrap();
         assert_eq!(
-            mock.fail_writes_during_refresh(&first, &store).await,
+            mock.fail_writes_during_refresh(&store, first.access_token())
+                .await,
             Err(AuthError::StorageUnavailable)
         );
         let restarted = mock.restart_from(&store).await;
         assert_eq!(restarted.access_token().await, Err(AuthError::NotConnected));
         let second = mock.restore(&store).await.unwrap();
+        assert_unsaved_grant(&second).await;
         assert_eq!(
             second.access_token().await,
             Err(AuthError::StorageUnavailable)
         );
         store.fail_writes.store(false, Ordering::SeqCst);
         assert_eq!(second.access_token().await.unwrap(), "refreshed-access");
+        assert!(first.status().await.plan_usage_enabled);
         assert_eq!(
             store.saved_tokens().refresh_token.as_deref(),
             Some("rotated-refresh")
@@ -1751,7 +2012,8 @@ jrO5NqXRRuF6G6Lqsiju11g=
             let first = mock.interrupted(&store, Some(StatusCode::OK)).await;
             let second = mock.restore(&store).await.unwrap();
             let result = if fail_write {
-                mock.fail_writes_during_refresh(&first, &store).await
+                mock.fail_writes_during_refresh(&store, first.access_token())
+                    .await
             } else {
                 first.access_token().await
             };
@@ -1837,11 +2099,12 @@ jrO5NqXRRuF6G6Lqsiju11g=
         mock.data.lock().await.refresh_error =
             Some((StatusCode::SERVICE_UNAVAILABLE, "temporary".into()));
         assert_eq!(
-            mock.fail_writes_during_refresh(&first, &store).await,
+            mock.fail_writes_during_refresh(&store, first.access_token())
+                .await,
             Err(AuthError::StorageUnavailable)
         );
         let peer = mock.restore(&store).await.unwrap();
-        assert!(peer.status().await.connected);
+        assert_unsaved_grant(&peer).await;
         assert!(store.saved().registration.unwrap().tokens.is_none());
         mock.data.lock().await.refresh_error = None;
         assert_eq!(
@@ -1851,6 +2114,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
         assert_eq!(mock.data.lock().await.forms.len(), 2);
         store.fail_writes.store(false, Ordering::SeqCst);
         assert_eq!(peer.access_token().await.unwrap(), "refreshed-access");
+        assert!(first.status().await.plan_usage_enabled);
         let data = mock.data.lock().await;
         assert_eq!(data.forms.len(), 3);
         assert_eq!(data.forms[2]["refresh_token"], "first-refresh");
@@ -1881,7 +2145,8 @@ jrO5NqXRRuF6G6Lqsiju11g=
                 mock.auth.access_token().await,
                 Err(AuthError::ProviderUnavailable)
             );
-            assert!(mock.auth.status().await.connected);
+            let status = mock.auth.status().await;
+            assert!(status.connected && status.plan_usage_enabled);
             assert_eq!(
                 mock.store().saved_tokens().refresh_token.as_deref(),
                 Some("first-refresh")
