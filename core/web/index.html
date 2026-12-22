@@ -15,7 +15,17 @@
         <h1>Start with a prompt.</h1>
         <p>Connect a provider, choose your billing method, and ask your first question.</p>
       </header>
-      <section aria-labelledby="connection-heading">
+      <section id="unlock-section" aria-labelledby="unlock-heading">
+        <h2 id="unlock-heading">Unlock Tachikoma</h2>
+        <form id="unlock-form" autocomplete="off">
+          <label for="bootstrap">Unlock code</label>
+          <input id="bootstrap" type="password" autocomplete="off" aria-describedby="unlock-help" required>
+          <p id="unlock-help" class="muted">Enter the code from the terminal where you started core. Each restart creates a new code.</p>
+          <button id="unlock" type="submit">Unlock</button>
+        </form>
+        <p id="unlock-message" role="status" aria-live="polite"></p>
+      </section>
+      <section id="connection-section" aria-labelledby="connection-heading" hidden>
         <h2 id="connection-heading">1. Choose a connection</h2>
         <label for="connection">Provider and authentication</label>
         <select id="connection" disabled>
@@ -32,7 +42,7 @@
           <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">Manage usage in ChatGPT settings ↗</a>
         </div>
       </section>
-      <section aria-labelledby="prompt-heading">
+      <section id="prompt-section" aria-labelledby="prompt-heading" hidden>
         <h2 id="prompt-heading">2. Invoke</h2>
         <form id="prompt-form">
           <label for="prompt">Prompt</label>

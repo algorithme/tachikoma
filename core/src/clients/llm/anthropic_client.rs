@@ -28,6 +28,12 @@ pub struct AnthropicChat {
 }
 
 impl AnthropicChat {
+    #[cfg(test)]
+    pub(crate) fn with_test_endpoint(mut self, endpoint: String) -> Self {
+        self.endpoint = endpoint;
+        self
+    }
+
     pub fn new(config: AnthropicConfig, retry: RetryConfig) -> Result<Self, LLMError> {
         Ok(Self {
             http: http_client(retry.timeout)?,

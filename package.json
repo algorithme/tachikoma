@@ -8,6 +8,6 @@
     "lint": "cargo clippy --workspace --all-targets --locked -- -D warnings",
     "fmt": "cargo fmt --all",
     "fmt:check": "cargo fmt --all -- --check",
-    "test": "cargo test --workspace --locked"
+    "test": "cargo test --workspace --locked && node --test core/tests/web_app.test.mjs"
   }
 }
