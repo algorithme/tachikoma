@@ -14,7 +14,7 @@ use tokio::sync::{OnceCell, Semaphore};
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthError, OpenAISubscription, random_secret},
+    auth::{AuthError, OpenAISubscription, PendingWrite, random_secret},
     clients::llm::anthropic_client::AnthropicChat,
     clients::llm::openai_client::{OpenAIAuthentication, OpenAIChat},
     common::config::{LLMProviderConfig, OpenAIAuthMode, ProviderKind, SecretString},
@@ -56,15 +56,22 @@ pub(crate) fn build_router(
     config: LLMProviderConfig,
     address: SocketAddr,
     bootstrap: SecretString,
+    subscription: Option<OpenAISubscription>,
 ) -> std::io::Result<Router> {
+    // Browsers omit the default HTTP port from both Host and Origin.
+    let host = if address.port() == 80 {
+        address.ip().to_string()
+    } else {
+        address.to_string()
+    };
     Ok(router(Arc::new(AppState {
         config,
-        host: address.to_string(),
-        origin: format!("http://{address}"),
+        origin: format!("http://{host}"),
+        host,
         bootstrap,
         session: SecretString::new(random_secret())?,
         csrf_token: Uuid::new_v4().to_string(),
-        subscription: OnceCell::new(),
+        subscription: OnceCell::new_with(subscription),
         invocation: Semaphore::new(1),
         #[cfg(test)]
         providers: tests::TestProviders::default(),
@@ -157,9 +164,27 @@ async fn session(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let (subscription, subscription_error) = match state.subscription().await {
-        Ok(subscription) => (Some(subscription.status().await), None),
+        Ok(subscription) => {
+            let status = subscription.status().await;
+            let error = status.pending_write.map(|operation| match operation {
+                PendingWrite::Save => "Subscription changes could not be saved. Unlock the operating system credential store and sign in again.".to_owned(),
+                PendingWrite::Disconnect { .. } => "Disconnect is incomplete. Unlock the operating system credential store and retry Disconnect to remove the saved credentials.".to_owned(),
+            });
+            (Some(status), error)
+        }
         Err(error) => (None, Some(error.to_string())),
     };
+    let provider = state
+        .config
+        .preferred_provider
+        .map(|provider| match provider {
+            ProviderKind::OpenAI => "openai",
+            ProviderKind::Anthropic => "anthropic",
+        });
+    let auth = state.config.openai.preferred_auth.map(|mode| match mode {
+        OpenAIAuthMode::ApiKey => "api_key",
+        OpenAIAuthMode::Subscription => "subscription",
+    });
     let preferred = match state.config.preferred_provider {
         Some(ProviderKind::Anthropic) => Some(Connection::AnthropicApiKey),
         Some(ProviderKind::OpenAI) => match state.config.openai.preferred_auth {
@@ -171,8 +196,10 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
     };
     Json(json!({
         "csrf_token": state.csrf_token,
+        "preferred_provider": provider,
         "preferred_connection": preferred,
         "openai": {
+            "preferred_auth": auth,
             "model": state.config.openai.model,
             "api_key_present": state.config.openai.api_key.is_some(),
             "subscription": subscription,
@@ -227,9 +254,7 @@ async fn invoke(
         Connection::OpenaiSubscription => {
             let subscription = match state.subscription().await {
                 Ok(subscription) => subscription.clone(),
-                Err(auth_error) => {
-                    return error(StatusCode::SERVICE_UNAVAILABLE, &auth_error.to_string());
-                }
+                Err(auth_error) => return llm_error(LLMError::Authentication(auth_error)),
             };
             match OpenAIChat::new(
                 state.config.openai.clone(),
@@ -336,9 +361,14 @@ async fn disconnect(State(state): State<Arc<AppState>>) -> Response {
 fn llm_error(cause: LLMError) -> Response {
     let status = match cause {
         LLMError::Configuration(_) | LLMError::InvalidPrompt => StatusCode::BAD_REQUEST,
-        LLMError::Authentication(
-            AuthError::ProviderUnavailable | AuthError::StorageUnavailable,
-        ) => StatusCode::SERVICE_UNAVAILABLE,
+        LLMError::Authentication(AuthError::StorageUnavailable) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": cause.to_string(), "code": "credential_store_unavailable"})),
+            )
+                .into_response();
+        }
+        LLMError::Authentication(AuthError::ProviderUnavailable) => StatusCode::SERVICE_UNAVAILABLE,
         LLMError::Authentication(_) => StatusCode::UNAUTHORIZED,
         _ => StatusCode::BAD_GATEWAY,
     };
@@ -437,11 +467,24 @@ mod tests {
     }
 
     fn action(path: &str, body: Value) -> Request<Body> {
-        local(path)
+        action_at(HOST, ORIGIN, SESSION, CSRF, path, body)
+    }
+
+    fn action_at(
+        host: &str,
+        origin: &str,
+        session: &str,
+        csrf: &str,
+        path: &str,
+        body: Value,
+    ) -> Request<Body> {
+        Request::builder()
+            .uri(path)
+            .header("host", host)
             .method("POST")
-            .header("origin", ORIGIN)
-            .header("x-csrf-token", CSRF)
-            .header("x-tachikoma-session", SESSION)
+            .header("origin", origin)
+            .header("x-csrf-token", csrf)
+            .header("x-tachikoma-session", session)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -515,22 +558,130 @@ mod tests {
         }
     }
 
-    async fn unlock(app: &Router, bootstrap: &str) -> String {
-        let request = local("/api/session")
+    fn session_request(host: &str, bootstrap: &str) -> Request<Body> {
+        Request::builder()
+            .uri("/api/session")
+            .header("host", host)
             .header("x-tachikoma-bootstrap", bootstrap)
             .body(Body::empty())
-            .unwrap();
-        let result = success(app, request).await;
+            .unwrap()
+    }
+
+    async fn unlock(app: &Router, host: &str, bootstrap: &str) -> String {
+        let result = success(app, session_request(host, bootstrap)).await;
         assert_eq!(result.as_object().unwrap().len(), 1);
         result["session"].as_str().unwrap().to_owned()
     }
 
     async fn owner_status(app: &Router, session: &str) -> Value {
-        let request = local("/api/status")
+        status_at(app, HOST, session).await
+    }
+
+    async fn status_at(app: &Router, host: &str, session: &str) -> Value {
+        let request = Request::builder()
+            .uri("/api/status")
+            .header("host", host)
             .header("x-tachikoma-session", session)
             .body(Body::empty())
             .unwrap();
         success(app, request).await
+    }
+
+    async fn reject_header_variants(
+        app: &Router,
+        request: impl Fn() -> Request<Body>,
+        name: &'static str,
+        wrong: &[&str],
+    ) {
+        let mut missing = request();
+        let value = missing.headers_mut().remove(name).unwrap();
+        denied(app, missing).await;
+        let mut duplicate = request();
+        duplicate.headers_mut().append(name, value);
+        denied(app, duplicate).await;
+        for value in wrong {
+            let mut invalid = request();
+            invalid.headers_mut().insert(name, value.parse().unwrap());
+            denied(app, invalid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn router_uses_one_canonical_loopback_authority_for_requests_and_oauth() {
+        for (port, host, origin, other_host, other_origin) in [
+            (80, "127.0.0.1", "http://127.0.0.1", HOST, ORIGIN),
+            (3000, HOST, ORIGIN, "127.0.0.1", "http://127.0.0.1"),
+        ] {
+            let mock = MockOAuth::new().await;
+            let app = build_router(
+                provider_config(true),
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                SecretString::new(BOOTSTRAP).unwrap(),
+                Some(mock.auth.clone()),
+            )
+            .unwrap();
+            let unlock_request = || session_request(host, BOOTSTRAP);
+            let wrong_hosts = ["localhost", "example.test", "127.0.0.1:80", other_host];
+            reject_header_variants(&app, unlock_request, "host", &wrong_hosts).await;
+            reject_header_variants(&app, unlock_request, "x-tachikoma-bootstrap", &["wrong"]).await;
+            let session = unlock(&app, host, BOOTSTRAP).await;
+            let status = status_at(&app, host, &session).await;
+            let csrf = status["csrf_token"].as_str().unwrap();
+            let post = |path, body| action_at(host, origin, &session, csrf, path, body);
+            let login = || post("/api/openai/login", json!({}));
+            for (path, body) in [
+                ("/api/openai/login", json!({})),
+                (
+                    "/api/invoke",
+                    json!({"connection":"openai_api_key","prompt":"Hello"}),
+                ),
+            ] {
+                let request = || post(path, body.clone());
+                reject_header_variants(&app, request, "host", &wrong_hosts).await;
+                reject_header_variants(
+                    &app,
+                    request,
+                    "origin",
+                    &[
+                        "http://example.test",
+                        "http://127.0.0.1:80",
+                        other_origin,
+                        &format!("https://{host}"),
+                    ],
+                )
+                .await;
+                reject_header_variants(&app, request, "x-tachikoma-session", &[BOOTSTRAP]).await;
+                reject_header_variants(&app, request, "x-csrf-token", &["wrong"]).await;
+            }
+            assert!(!mock.has_pending_login().await);
+            let result = success(&app, login()).await;
+            let query: HashMap<_, _> = reqwest::Url::parse(result["url"].as_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect();
+            assert_eq!(query["redirect_uri"], format!("{origin}/auth/callback"));
+            mock.data.lock().await.nonce = query["nonce"].clone();
+            let callback = || {
+                Request::builder()
+                    .uri(format!(
+                        "/auth/callback?state={}&code=fixture&client_id=oaiapp_test",
+                        query["state"]
+                    ))
+                    .header("host", host)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            reject_header_variants(&app, callback, "host", &wrong_hosts).await;
+            assert!(mock.has_pending_login().await);
+            assert!(mock.data.lock().await.forms.is_empty());
+            let response = send(&app, callback(), StatusCode::SEE_OTHER).await;
+            assert_eq!(response.headers()[header::LOCATION], "/?login=complete");
+            let data = mock.data.lock().await;
+            assert_eq!(data.forms.len(), 1);
+            assert_eq!(data.forms[0]["redirect_uri"], query["redirect_uri"]);
+            assert!(data.model_auth.is_empty() && data.message_auth.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -540,15 +691,16 @@ mod tests {
                 provider_config(true),
                 HOST.parse().unwrap(),
                 SecretString::new(code).unwrap(),
+                None,
             )
             .unwrap()
         };
         let code = random_secret();
         let previous = launch(&code);
-        let old_session = unlock(&previous, &code).await;
+        let old_session = unlock(&previous, HOST, &code).await;
         let new_code = random_secret();
         let app = launch(&new_code);
-        let session = unlock(&app, &new_code).await;
+        let session = unlock(&app, HOST, &new_code).await;
         assert!(session != old_session && session != new_code && code != new_code);
         let status = owner_status(&app, &session).await;
         let csrf = status["csrf_token"].as_str().unwrap();
@@ -609,9 +761,10 @@ mod tests {
             provider_config(false),
             HOST.parse().unwrap(),
             SecretString::new(BOOTSTRAP).unwrap(),
+            None,
         )
         .unwrap();
-        let stale = unlock(&previous, BOOTSTRAP).await;
+        let stale = unlock(&previous, HOST, BOOTSTRAP).await;
         for storage in [false, true] {
             let state = configured(&mock, storage);
             let app = router(state.clone());
@@ -637,23 +790,26 @@ mod tests {
         assert!(!mock.has_pending_login().await);
         assert_eq!(mock.auth.access_token().await.unwrap(), "first-access");
         let data = mock.data.lock().await;
-        assert!(!data.revoked);
+        assert!(data.revocations.is_empty());
         assert_eq!(data.forms.len(), 1);
         assert!(data.model_auth.is_empty() && data.message_auth.is_empty());
     }
 
     #[tokio::test]
     async fn owner_requests_still_require_exact_browser_headers_and_bounded_bodies() {
-        let app = router(Arc::new(state(provider_config(false), None)));
-        for (name, valid, wrong) in [
-            ("host", HOST, "localhost:3000"),
-            ("origin", ORIGIN, "https://evil.example"),
-            ("x-csrf-token", CSRF, "invalid"),
+        let mock = MockOAuth::new().await;
+        mock.login().await;
+        let app = router(configured(&mock, true));
+        for (name, valid, wrong, alternate) in [
+            ("host", HOST, "localhost:3000", "127.0.0.1"),
+            ("origin", ORIGIN, "https://evil.example", "http://127.0.0.1"),
+            ("x-csrf-token", CSRF, "invalid", SESSION),
         ] {
             for values in [
                 vec![],
                 vec![""],
                 vec![wrong],
+                vec![alternate],
                 vec!["null"],
                 vec![valid, valid],
             ] {
@@ -681,6 +837,22 @@ mod tests {
             json!({"connection": "openai_api_key", "prompt": "x".repeat(65536)}),
         );
         send(&app, oversized, StatusCode::PAYLOAD_TOO_LARGE).await;
+
+        let data = mock.data.lock().await;
+        assert!(data.model_auth.is_empty() && data.message_auth.is_empty());
+        drop(data);
+        for connection in CONNECTIONS {
+            assert_eq!(
+                success(&app, invocation(connection)).await["text"],
+                "fixture reply"
+            );
+        }
+        let data = mock.data.lock().await;
+        assert_eq!(
+            data.model_auth,
+            ["Bearer private-openai-test-key", "Bearer first-access"]
+        );
+        assert_eq!(data.message_auth, ["Bearer private-anthropic-test-key"]);
     }
 
     #[tokio::test]
@@ -710,24 +882,71 @@ mod tests {
     }
 
     async fn begin_login(app: &Router, mock: &MockOAuth) -> HashMap<String, String> {
-        let result = success(app, action("/api/openai/login", json!({}))).await;
-        let url = result["url"].as_str().unwrap();
-        for value in [
-            BOOTSTRAP,
-            SESSION,
-            CSRF,
-            "first-access",
-            "first-refresh",
-            "id_token",
-            "code_verifier",
-        ] {
-            assert!(!url.contains(value));
+        // Even a grant that now requires sign-in can still be in the store.
+        let mut secrets = mock.saved_login_secrets().await;
+        if mock.auth.status().await.connected {
+            assert!(!secrets.is_empty());
         }
-        let query: HashMap<_, _> = reqwest::Url::parse(url)
-            .unwrap()
-            .query_pairs()
-            .into_owned()
-            .collect();
+        let response = send(app, action("/api/openai/login", json!({})), StatusCode::OK).await;
+        let headers = response.headers().clone();
+        let body = text(response).await;
+        let result: Value = serde_json::from_str(&body).unwrap();
+        let url = result["url"].as_str().unwrap();
+        assert_eq!(result, json!({"url": url}));
+        secrets.push(mock.pending_verifier().await);
+        secrets.extend(
+            [
+                BOOTSTRAP,
+                SESSION,
+                CSRF,
+                "id_token",
+                "code_verifier",
+                "private-openai-test-key",
+                "private-anthropic-test-key",
+            ]
+            .map(str::to_owned),
+        );
+        for secret in &secrets {
+            assert!(!body.contains(secret) && !url.contains(secret));
+            assert!(
+                headers
+                    .values()
+                    .all(|value| !value.to_str().unwrap().contains(secret))
+            );
+        }
+        let url = reqwest::Url::parse(url).unwrap();
+        assert_eq!(
+            url.as_str().split_once('?').unwrap().0,
+            format!("{}/authorize", mock.base)
+        );
+        assert!(url.fragment().is_none());
+        let mut query = HashMap::new();
+        for (name, value) in url.query_pairs().into_owned() {
+            assert!(matches!(
+                name.as_str(),
+                "client_id"
+                    | "ext_agent_host_id"
+                    | "response_type"
+                    | "redirect_uri"
+                    | "scope"
+                    | "resource"
+                    | "state"
+                    | "nonce"
+                    | "code_challenge_method"
+                    | "code_challenge"
+                    | "agent_name_hint"
+                    | "prompt"
+            ));
+            assert!(!secrets.iter().any(|secret| value.contains(secret)));
+            assert!(query.insert(name, value).is_none());
+        }
+        assert_eq!(query["response_type"], "code");
+        assert!(
+            query["scope"]
+                .split_whitespace()
+                .any(|scope| scope == "email")
+        );
+        assert_eq!(query["resource"], "https://api.openai.com/v1");
         assert_eq!(query["redirect_uri"], format!("{ORIGIN}/auth/callback"));
         assert_eq!(query["code_challenge_method"], "S256");
         mock.data.lock().await.nonce = query["nonce"].clone();
@@ -738,7 +957,7 @@ mod tests {
     async fn only_an_owner_started_login_can_complete_and_callback_does_not_unlock() {
         let mock = MockOAuth::new().await;
         let app = router(configured(&mock, true));
-        let session = unlock(&app, BOOTSTRAP).await;
+        let session = unlock(&app, HOST, BOOTSTRAP).await;
         assert_eq!(session, SESSION);
         assert_eq!(owner_status(&app, &session).await["csrf_token"], CSRF);
 
@@ -753,9 +972,27 @@ mod tests {
             "/?login=failed",
         )
         .await;
-        for (i, client) in ["dynamic_agent_client", "oaiapp_test"].iter().enumerate() {
+        let mut previous = expired;
+        // Reauthorize once with full permission, then again after a limited grant.
+        for (i, client) in ["dynamic_agent_client", "oaiapp_test", "oaiapp_test"]
+            .iter()
+            .enumerate()
+        {
             let query = begin_login(&app, &mock).await;
             assert_eq!(query["client_id"], *client);
+            assert_eq!(query["ext_agent_host_id"], previous["ext_agent_host_id"]);
+            assert_eq!(
+                query.get("agent_name_hint").map(String::as_str),
+                (i == 0).then_some("Tachikoma")
+            );
+            assert_eq!(
+                query.get("prompt").map(String::as_str),
+                (i == 2).then_some("consent")
+            );
+            for key in ["state", "nonce", "code_challenge"] {
+                assert_ne!(query[key], previous[key]);
+            }
+            mock.data.lock().await.limited_scope = i == 1;
             for invalid in ["code=missing", "code=mismatch&state=forged"] {
                 check_callback(&app, invalid, "/?login=failed").await;
             }
@@ -789,14 +1026,287 @@ mod tests {
                 "person@example.test"
             );
             assert_eq!(status["openai"]["subscription"]["connected"], true);
+            assert_eq!(
+                status["openai"]["subscription"]["plan_usage_enabled"],
+                i != 1
+            );
+            previous = query;
         }
         let result = success(&app, action("/api/openai/disconnect", json!({}))).await;
         assert_eq!(result["disconnected"], true);
-        assert!(mock.data.lock().await.revoked);
+        assert_eq!(mock.data.lock().await.revocations, ["first-refresh"]);
         assert_eq!(
             owner_status(&app, &session).await["openai"]["subscription"]["connected"],
             false
         );
+    }
+
+    #[tokio::test]
+    async fn status_retains_each_configured_preference_without_inferring_billing_from_keys() {
+        for (provider, name) in [
+            (None, None),
+            (Some(ProviderKind::OpenAI), Some("openai")),
+            (Some(ProviderKind::Anthropic), Some("anthropic")),
+        ] {
+            for (auth, method, openai_connection) in [
+                (None, None, None),
+                (
+                    Some(OpenAIAuthMode::ApiKey),
+                    Some("api_key"),
+                    Some("openai_api_key"),
+                ),
+                (
+                    Some(OpenAIAuthMode::Subscription),
+                    Some("subscription"),
+                    Some("openai_subscription"),
+                ),
+            ] {
+                let mut config = provider_config(true);
+                config.preferred_provider = provider;
+                config.openai.preferred_auth = auth;
+                let app = router(Arc::new(state(config, None)));
+                let status = owner_status(&app, SESSION).await;
+                assert_eq!(status.get("preferred_provider"), Some(&json!(name)));
+                assert_eq!(status["openai"].get("preferred_auth"), Some(&json!(method)));
+                assert_eq!(status["openai"]["api_key_present"], true);
+                assert_eq!(status["anthropic"]["api_key_present"], true);
+                let connection = match provider {
+                    Some(ProviderKind::Anthropic) => Some("anthropic_api_key"),
+                    Some(ProviderKind::OpenAI) => openai_connection,
+                    None => None,
+                };
+                assert_eq!(status.get("preferred_connection"), Some(&json!(connection)));
+            }
+        }
+    }
+
+    async fn assert_invoke_store_failure(app: &Router) {
+        let response = send(
+            app,
+            invocation("openai_subscription"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+        let body: Value = serde_json::from_str(&text(response).await).unwrap();
+        assert_eq!(body["error"], AuthError::StorageUnavailable.to_string());
+        assert_eq!(body["code"], "credential_store_unavailable");
+    }
+
+    #[tokio::test]
+    async fn failed_login_callback_reports_unsaved_authorization_until_retry() {
+        let mock = MockOAuth::new().await;
+        mock.data.lock().await.limited_scope = true;
+        mock.login().await;
+        mock.data.lock().await.limited_scope = false;
+        let app = router(configured(&mock, true));
+        let attempt = begin_login(&app, &mock).await;
+        mock.fail_writes(true);
+        check_callback(
+            &app,
+            &format!("code=test&state={}", attempt["state"]),
+            "/?login=failed",
+        )
+        .await;
+        let status = owner_status(&app, SESSION).await;
+        let openai = &status["openai"];
+        assert_eq!(openai["subscription"]["pending_write"], "save");
+        assert_eq!(openai["subscription"]["plan_usage_enabled"], false);
+        assert!(
+            openai["subscription_error"]
+                .as_str()
+                .unwrap()
+                .contains("sign in again")
+        );
+        assert_invoke_store_failure(&app).await;
+        assert!(mock.data.lock().await.model_auth.is_empty());
+
+        mock.fail_writes(false);
+        let retry = begin_login(&app, &mock).await;
+        check_callback(
+            &app,
+            &format!("code=retry&state={}", retry["state"]),
+            "/?login=complete",
+        )
+        .await;
+        let status = owner_status(&app, SESSION).await;
+        assert!(status["openai"]["subscription_error"].is_null());
+        assert!(status["openai"]["subscription"]["pending_write"].is_null());
+        assert_eq!(status["openai"]["subscription"]["plan_usage_enabled"], true);
+        success(&app, invocation("openai_subscription")).await;
+        assert_eq!(mock.data.lock().await.model_auth, ["Bearer first-access"]);
+
+        // Even the pre-redirect write can fail on an already connected tab.
+        mock.fail_writes(true);
+        send(
+            &app,
+            action("/api/openai/login", json!({})),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+        assert!(!mock.has_pending_login().await);
+        let status = owner_status(&app, SESSION).await;
+        assert_eq!(status["openai"]["subscription"]["pending_write"], "save");
+        assert_eq!(
+            status["openai"]["subscription"]["plan_usage_enabled"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_reports_local_failure_before_any_remote_warning() {
+        for fail_revocation in [false, true] {
+            for fail_removal in [false, true] {
+                let mock = MockOAuth::new().await;
+                mock.login().await;
+                mock.data.lock().await.fail_revocation = fail_revocation;
+                let app = router(configured(&mock, true));
+                let disconnect = || action("/api/openai/disconnect", json!({}));
+                if fail_removal {
+                    mock.fail_writes(true);
+                    let response = send(&app, disconnect(), StatusCode::SERVICE_UNAVAILABLE).await;
+                    assert_eq!(
+                        text(response).await,
+                        json!({"error": AuthError::StorageUnavailable.to_string()}).to_string()
+                    );
+                    // Another tab may still have a ready subscription selected.
+                    assert_invoke_store_failure(&app).await;
+                    let status = owner_status(&app, SESSION).await;
+                    let openai = &status["openai"];
+                    assert_eq!(openai["subscription"]["pending_write"], "disconnect");
+                    assert_eq!(openai["subscription"]["can_disconnect"], true);
+                    assert_eq!(openai["subscription"]["plan_usage_enabled"], false);
+                    assert!(
+                        openai["subscription_error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("retry Disconnect")
+                    );
+                    assert!(!status.to_string().contains("Signed out locally"));
+                    mock.fail_writes(false);
+                }
+                if fail_revocation {
+                    let response = send(&app, disconnect(), StatusCode::SERVICE_UNAVAILABLE).await;
+                    assert_eq!(
+                        text(response).await,
+                        json!({"error": AuthError::RemoteRevocationUnconfirmed.to_string()})
+                            .to_string()
+                    );
+                } else {
+                    assert_eq!(success(&app, disconnect()).await["disconnected"], true);
+                }
+                let status = owner_status(&app, SESSION).await;
+                assert_eq!(status["openai"]["subscription"]["connected"], false);
+                assert_eq!(status["openai"]["subscription"]["can_disconnect"], false);
+                assert!(status["openai"]["subscription"]["pending_write"].is_null());
+                assert!(status["openai"]["subscription_error"].is_null());
+                assert_eq!(mock.data.lock().await.revocations, ["first-refresh"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_reports_a_failed_rotation_save_without_sending_the_prompt() {
+        let mock = MockOAuth::new().await;
+        mock.login().await;
+        mock.expire().await;
+        let app = router(configured(&mock, true));
+        let status = owner_status(&app, SESSION).await;
+        assert_eq!(status["openai"]["subscription"]["plan_usage_enabled"], true);
+        mock.fail_writes_during_refresh(mock.store(), assert_invoke_store_failure(&app))
+            .await;
+        let status = owner_status(&app, SESSION).await;
+        let account = &status["openai"]["subscription"];
+        assert_eq!(account["pending_write"], "save");
+        assert_eq!(account["plan_usage_enabled"], false);
+        assert!(mock.data.lock().await.model_auth.is_empty());
+
+        mock.fail_writes(false);
+        success(&app, invocation("openai_subscription")).await;
+        let data = mock.data.lock().await;
+        assert_eq!(data.forms.len(), 2); // One sign-in and one rotation.
+        assert_eq!(data.model_auth, ["Bearer refreshed-access"]);
+    }
+
+    #[tokio::test]
+    async fn a_grant_without_refresh_requires_sign_in_only_inside_the_refresh_window() {
+        let mock = MockOAuth::new().await;
+        mock.data.lock().await.access_only_expires_in = Some(30);
+        let initial = mock.login().await;
+        let app = router(configured(&mock, true));
+        let invoke = || invocation("openai_subscription");
+        let response = send(&app, invoke(), StatusCode::UNAUTHORIZED).await;
+        assert_eq!(
+            text(response).await,
+            json!({"error": AuthError::SignInRequired.to_string()}).to_string()
+        );
+        let status = owner_status(&app, SESSION).await;
+        let account = &status["openai"]["subscription"];
+        assert_eq!(account["connected"], false);
+        assert_eq!(account["plan_usage_enabled"], false);
+        assert!(!mock.saved_login_secrets().await.is_empty());
+        assert_eq!(account["can_disconnect"], true);
+        assert_eq!(account["email"], "person@example.test");
+        assert!(account["pending_write"].is_null());
+        assert!(mock.data.lock().await.model_auth.is_empty());
+
+        mock.data.lock().await.access_only_expires_in = Some(3600);
+        let retry = begin_login(&app, &mock).await;
+        assert_eq!(retry["client_id"], "oaiapp_test");
+        assert_eq!(retry["ext_agent_host_id"], initial["ext_agent_host_id"]);
+        check_callback(
+            &app,
+            &format!("code=retry&state={}", retry["state"]),
+            "/?login=complete",
+        )
+        .await;
+        let status = owner_status(&app, SESSION).await;
+        assert_eq!(status["openai"]["subscription"]["plan_usage_enabled"], true);
+        assert_eq!(status["openai"]["subscription"]["can_disconnect"], true);
+        success(&app, invoke()).await;
+        let data = mock.data.lock().await;
+        assert_eq!(data.forms.len(), 2);
+        assert_eq!(data.model_auth, ["Bearer first-access"]);
+    }
+
+    #[tokio::test]
+    async fn subscription_auth_loss_and_temporary_outages_keep_distinct_http_statuses() {
+        let mock = MockOAuth::new().await;
+        mock.login().await;
+        mock.expire().await;
+        let app = router(configured(&mock, true));
+        let invoke = || invocation("openai_subscription");
+        mock.data.lock().await.refresh_error =
+            Some((StatusCode::SERVICE_UNAVAILABLE, "temporary".into()));
+        let response = send(&app, invoke(), StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(
+            text(response).await,
+            json!({"error": AuthError::ProviderUnavailable.to_string()}).to_string()
+        );
+        let status = owner_status(&app, SESSION).await;
+        assert_eq!(status["openai"]["subscription"]["plan_usage_enabled"], true);
+        mock.data.lock().await.refresh_error =
+            Some((StatusCode::BAD_REQUEST, "invalid_grant".into()));
+        send(&app, invoke(), StatusCode::UNAUTHORIZED).await;
+        let status = owner_status(&app, SESSION).await;
+        assert_eq!(status["openai"]["subscription"]["connected"], false);
+        assert_eq!(status["openai"]["subscription"]["can_disconnect"], false);
+        mock.login().await;
+        mock.expire().await;
+        {
+            let mut data = mock.data.lock().await;
+            data.refresh_error = None;
+            data.limited_scope = true;
+        }
+        send(&app, invoke(), StatusCode::UNAUTHORIZED).await;
+        let status = owner_status(&app, SESSION).await;
+        assert_eq!(status["openai"]["subscription"]["connected"], true);
+        assert_eq!(
+            status["openai"]["subscription"]["plan_usage_enabled"],
+            false
+        );
+        let review = begin_login(&app, &mock).await;
+        assert_eq!(review["prompt"], "consent");
+        assert!(mock.data.lock().await.model_auth.is_empty());
     }
 
     #[tokio::test]
@@ -807,19 +1317,14 @@ mod tests {
                 mock.login().await;
             }
             let app = router(configured(&mock, storage));
-            let session = unlock(&app, BOOTSTRAP).await;
+            let session = unlock(&app, HOST, BOOTSTRAP).await;
             assert_eq!(session, SESSION);
             let status = owner_status(&app, &session).await;
             assert_eq!(status["csrf_token"], CSRF);
             assert_eq!(status["openai"]["subscription_error"].is_null(), storage);
             for connection in CONNECTIONS {
                 if !storage && connection == "openai_subscription" {
-                    send(
-                        &app,
-                        invocation(connection),
-                        StatusCode::SERVICE_UNAVAILABLE,
-                    )
-                    .await;
+                    assert_invoke_store_failure(&app).await;
                 } else {
                     assert_eq!(
                         success(&app, invocation(connection)).await["text"],

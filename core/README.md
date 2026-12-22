@@ -623,6 +623,22 @@ For OpenAI subscription access, choose **OpenAI · ChatGPT subscription** and
 **Continue with ChatGPT**. The browser completes OpenAI's native authorization
 flow and returns to core. Check the connected account before invoking.
 **Disconnect** removes the subscription tokens and leaves the local tab unlocked.
+If the session can no longer be renewed, you can still use **Disconnect** to
+remove saved tokens without signing in again.
+
+If core cannot save a subscription change, unlock the OS credential store and
+choose **Retry ChatGPT sign-in**. If removal fails, choose **Retry Disconnect**
+before restarting core. Previously saved credentials can remain in the store
+until removal succeeds. If core reports that remote revocation was unconfirmed
+after local removal, disconnect Tachikoma in ChatGPT Settings.
+
+The page checks the account again after a disconnect attempt, a loss of
+authorization or a credential-store error during **Invoke**. Subscription
+**Invoke** stays disabled while status is unknown or changes are unsaved.
+If the check fails, reload the page. If the session cannot be renewed, choose
+**Continue with ChatGPT** to sign in again. If the account is connected
+without plan permission, choose **Review ChatGPT authorization**. You can
+still explicitly select a configured, separately billed API key.
 
 Before refreshing, core removes the saved tokens while keeping the registration.
 If that write fails, core sends no refresh request. Unlock the credential store
@@ -713,6 +729,13 @@ Missing credentials allow setup to load. Invocation requires the selected
 provider's model and credentials. Nonempty malformed configuration is rejected
 without printing secret values. API-key presence does not select API billing.
 
+Setup starts with the configured connection when the choice is complete.
+Otherwise it restores a compatible saved choice. With only `TACHIKOMA_LLM_PROVIDER=openai`,
+setup accepts either saved OpenAI method and asks you to choose one if neither
+is saved. Setting only `TACHIKOMA_OPENAI_AUTH_MODE` limits which saved OpenAI
+method can be restored and still allows a saved Anthropic choice. You can change
+the selection manually. Returning from ChatGPT sign-in shows the subscription.
+
 The server's retry settings are shared by both providers and loaded once at startup.
 With the defaults there are at most three HTTP attempts per model call. Backoff doubles on each
 retry, adds jitter, and is capped by the configured maximum. A valid
@@ -760,9 +783,11 @@ disconnect, so subsequent sign-ins return to that identity. A working OS
 credential store is required for subscription access; API-key access remains
 available without it. On Linux this requires a Secret Service implementation.
 
-The server binds only to `127.0.0.1` and checks the exact Host. The page sends the
-unlock code to `GET /api/session` in a header. Status and account actions require
-the separate session header. POSTs also require the exact Origin and CSRF token.
+The server binds only to `127.0.0.1` and checks the exact Host. The browser
+and OAuth callback omit the default HTTP port 80 and include other ports.
+The page sends the unlock code to `GET /api/session` in a header. Status and
+account actions require the separate session header. POSTs also require the
+exact Origin and CSRF token.
 Local API requests use the `same-origin` referrer policy and reject redirects.
 External navigation sends no referrer. The OAuth callback verifies an owner-started
 attempt using single-use state and PKCE and grants no browser session. Provider
