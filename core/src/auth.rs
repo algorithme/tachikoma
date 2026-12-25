@@ -16,7 +16,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jw
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
 const ISSUER: &str = "https://auth.openai.com";
@@ -26,6 +26,7 @@ const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const LOGIN_LIFETIME: Duration = Duration::from_secs(600);
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
+const REFRESH_GRANT: (&str, &str) = ("grant_type", "refresh_token");
 
 #[derive(Clone)]
 pub(crate) struct OpenAISubscription {
@@ -36,9 +37,10 @@ struct Inner {
     client: Client,
     endpoints: Endpoints,
     store: CredentialStore,
-    state: Mutex<AuthState>,
+    state: Arc<Mutex<AuthState>>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Endpoints {
     authorize: String,
     token: String,
@@ -150,13 +152,33 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+#[cfg(test)]
+#[derive(Default)]
+struct MemoryStore {
+    state: OnceCell<Arc<Mutex<AuthState>>>,
+    value: std::sync::Mutex<Option<String>>,
+    fail_writes: std::sync::atomic::AtomicBool,
+}
+
 enum CredentialStore {
     Os(Arc<keyring::Entry>),
     #[cfg(test)]
-    Memory(std::sync::Mutex<Option<String>>),
+    Memory(Arc<MemoryStore>),
 }
 
 impl CredentialStore {
+    // Every production handle addresses the single tachikoma-core /
+    // openai-subscription-v1 keyring entry. Keep the latest record (including
+    // unpersisted changes) and its lock together for the life of the process.
+    fn state_cell(&self) -> &OnceCell<Arc<Mutex<AuthState>>> {
+        static OS_STATE: OnceCell<Arc<Mutex<AuthState>>> = OnceCell::const_new();
+        match self {
+            Self::Os(_) => &OS_STATE,
+            #[cfg(test)]
+            Self::Memory(store) => &store.state,
+        }
+    }
+
     async fn read(&self) -> Result<Option<SavedAuth>, AuthError> {
         let value = match self {
             Self::Os(entry) => {
@@ -170,7 +192,7 @@ impl CredentialStore {
                 .map_err(|_| AuthError::StorageUnavailable)??
             }
             #[cfg(test)]
-            Self::Memory(value) => value.lock().unwrap().clone(),
+            Self::Memory(store) => store.value.lock().unwrap().clone(),
         };
         value
             .map(|value| serde_json::from_str(&value).map_err(|_| AuthError::StorageUnavailable))
@@ -191,8 +213,11 @@ impl CredentialStore {
                 .map_err(|_| AuthError::StorageUnavailable)?
             }
             #[cfg(test)]
-            Self::Memory(saved) => {
-                *saved.lock().unwrap() = Some(value);
+            Self::Memory(store) => {
+                if store.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(AuthError::StorageUnavailable);
+                }
+                *store.value.lock().unwrap() = Some(value);
                 Ok(())
             }
         }
@@ -202,6 +227,14 @@ impl CredentialStore {
 impl OpenAISubscription {
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
+        let state = Arc::new(Mutex::new(AuthState {
+            saved: SavedAuth {
+                host_id: Uuid::new_v4().urn().to_string(),
+                registration: None,
+            },
+            pending: None,
+            dirty: false,
+        }));
         Self {
             inner: Arc::new(Inner {
                 client: Client::builder()
@@ -211,15 +244,11 @@ impl OpenAISubscription {
                     .build()
                     .unwrap(),
                 endpoints: Endpoints::default(),
-                store: CredentialStore::Memory(std::sync::Mutex::new(None)),
-                state: Mutex::new(AuthState {
-                    saved: SavedAuth {
-                        host_id: Uuid::new_v4().urn().to_string(),
-                        registration: None,
-                    },
-                    pending: None,
-                    dirty: false,
-                }),
+                store: CredentialStore::Memory(Arc::new(MemoryStore {
+                    state: OnceCell::new_with(Some(state.clone())),
+                    ..MemoryStore::default()
+                })),
+                state,
             }),
         }
     }
@@ -249,29 +278,36 @@ impl OpenAISubscription {
         endpoints: Endpoints,
         store: CredentialStore,
     ) -> Result<Self, AuthError> {
-        let saved = store.read().await?.unwrap_or_else(|| SavedAuth {
-            host_id: Uuid::new_v4().urn().to_string(),
-            registration: None,
-        });
-        if Uuid::parse_str(&saved.host_id).is_err()
-            || saved.registration.as_ref().is_some_and(|r| {
-                !valid_client_id(&r.client_id)
-                    || r.subject.as_ref().is_some_and(String::is_empty)
-                    || !r.callback_path.starts_with('/')
+        let state = store
+            .state_cell()
+            .get_or_try_init(|| async {
+                let saved = store.read().await?.unwrap_or_else(|| SavedAuth {
+                    host_id: Uuid::new_v4().urn().to_string(),
+                    registration: None,
+                });
+                if Uuid::parse_str(&saved.host_id).is_err()
+                    || saved.registration.as_ref().is_some_and(|r| {
+                        !valid_client_id(&r.client_id)
+                            || r.subject.as_ref().is_some_and(String::is_empty)
+                            || !r.callback_path.starts_with('/')
+                    })
+                {
+                    return Err(AuthError::StorageUnavailable);
+                }
+                Ok(Arc::new(Mutex::new(AuthState {
+                    saved,
+                    pending: None,
+                    dirty: false,
+                })))
             })
-        {
-            return Err(AuthError::StorageUnavailable);
-        }
+            .await?
+            .clone();
         Ok(Self {
             inner: Arc::new(Inner {
                 client,
                 endpoints,
                 store,
-                state: Mutex::new(AuthState {
-                    saved,
-                    pending: None,
-                    dirty: false,
-                }),
+                state,
             }),
         })
     }
@@ -288,7 +324,7 @@ impl OpenAISubscription {
     }
 
     /// Call only after the exact loopback callback listener is bound.
-    /// Authorization URLs may contain an ID-token hint: do not log them.
+    /// Authorization URLs contain single-use state. Do not log them.
     pub(crate) async fn begin_login(&self, callback_uri: &str) -> Result<String, AuthError> {
         let this = self.clone();
         let callback_uri = callback_uri.to_owned();
@@ -338,16 +374,13 @@ impl OpenAISubscription {
                 ("code_challenge_method", "S256"),
                 ("code_challenge", challenge.as_str()),
             ]);
-            if let Some(registration) = registration {
-                if let Some(tokens) = &registration.tokens {
-                    query.append_pair("id_token_hint", &tokens.id_token);
-                    if !tokens.plan_usage_enabled() {
-                        // This method is reached through the user's sign-in action.
-                        query.append_pair("prompt", "consent");
-                    }
-                }
-            } else {
+            if registration.is_none() {
                 query.append_pair("agent_name_hint", "Tachikoma");
+            } else if registration
+                .and_then(|r| r.tokens.as_ref())
+                .is_some_and(|tokens| !tokens.plan_usage_enabled())
+            {
+                query.append_pair("prompt", "consent");
             }
         }
         state.pending = Some(pending);
@@ -461,7 +494,7 @@ impl OpenAISubscription {
         let registration = state
             .saved
             .registration
-            .as_ref()
+            .as_mut()
             .ok_or(AuthError::NotConnected)?;
         let tokens = registration
             .tokens
@@ -473,28 +506,37 @@ impl OpenAISubscription {
         if tokens.expires_at > unix_time()?.saturating_add(60) {
             return Ok(tokens.access_token.clone());
         }
-        let Some(refresh_token) = tokens.refresh_token.as_deref() else {
+        if tokens.refresh_token.is_none() {
             return Err(AuthError::SignInRequired);
-        };
+        }
         // Obtain verification keys before consuming a rotating refresh token.
         // A temporary discovery outage must leave the old session retryable.
         let jwks: JwkSet = self.get_json(&self.inner.endpoints.jwks).await?;
+
+        // A restart must never restore a token that the provider may have spent.
+        // Remove it durably before sending the grant, while holding the store lock.
+        let tokens = registration.tokens.take().unwrap();
+        if let Err(error) = self.persist(&mut state).await {
+            state.saved.registration.as_mut().unwrap().tokens = Some(tokens);
+            return Err(error);
+        }
+        let registration = state.saved.registration.as_mut().unwrap();
         let response = self
             .token_request(&[
-                ("grant_type", "refresh_token"),
+                REFRESH_GRANT,
                 ("client_id", &registration.client_id),
-                ("refresh_token", refresh_token),
+                ("refresh_token", tokens.refresh_token.as_deref().unwrap()),
                 ("resource", RESOURCE),
             ])
             .await;
         let response = match response {
             Ok(response) => response,
-            Err(AuthError::SignInRequired | AuthError::InvalidToken) => {
-                state.saved.registration.as_mut().unwrap().tokens = None;
+            Err(AuthError::ProviderUnavailable) => {
+                registration.tokens = Some(tokens);
                 self.persist(&mut state).await?;
-                return Err(AuthError::SignInRequired);
+                return Err(AuthError::ProviderUnavailable);
             }
-            Err(error) => return Err(error),
+            Err(_) => return Err(AuthError::SignInRequired),
         };
         let replacement = (|| {
             if let Some(id_token) = response.id_token.as_deref() {
@@ -517,24 +559,14 @@ impl OpenAISubscription {
             {
                 return Err(AuthError::InvalidToken);
             }
-            response.into_tokens(Some(tokens), &tokens.nonce)
-        })();
-        let replacement = match replacement {
-            Ok(replacement) => replacement,
-            Err(_) => {
-                // A successful exchange has consumed the old rotating token.
-                // If its replacement cannot be verified, require sign-in instead
-                // of replaying the consumed token on the next call.
-                state.saved.registration.as_mut().unwrap().tokens = None;
-                self.persist(&mut state).await?;
-                return Err(AuthError::SignInRequired);
-            }
-        };
+            response.into_tokens(Some(&tokens), &tokens.nonce)
+        })()
+        .map_err(|_| AuthError::SignInRequired)?;
         let allowed = replacement.plan_usage_enabled();
         let access_token = replacement.access_token.clone();
         // Keep the replacement in memory if storage fails. The next call retries
         // persistence before sending anything, rather than rotating the old token.
-        state.saved.registration.as_mut().unwrap().tokens = Some(replacement);
+        registration.tokens = Some(replacement);
         self.persist(&mut state).await?;
         if allowed {
             Ok(access_token)
@@ -589,7 +621,19 @@ impl OpenAISubscription {
             .await
             .map_err(|_| AuthError::ProviderUnavailable)?;
         let status = response.status();
-        let body = read_bounded(response).await?;
+        let body = read_bounded(response).await.map_err(|error| {
+            // Once a refresh succeeds, even an interrupted body can mean
+            // the old token is spent. Route it through terminal cleanup.
+            if !form.contains(&REFRESH_GRANT) {
+                return error;
+            }
+            match status {
+                StatusCode::OK => AuthError::InvalidToken,
+                StatusCode::TOO_MANY_REQUESTS => AuthError::ProviderUnavailable,
+                status if status.is_server_error() => AuthError::ProviderUnavailable,
+                _ => error,
+            }
+        })?;
         if status != StatusCode::OK {
             let terminal = serde_json::from_slice::<OAuthFailure>(&body)
                 .ok()
@@ -839,7 +883,7 @@ fn valid_client_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn random_secret() -> String {
+pub(crate) fn random_secret() -> String {
     // Two OS-random UUIDs provide 244 random bits; the 64-character string also
     // satisfies PKCE's verifier alphabet and length constraints.
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -868,17 +912,24 @@ async fn read_bounded(mut response: reqwest::Response) -> Result<Vec<u8>, AuthEr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::{
+        clients::llm::openai_client::{OpenAIAuthentication, OpenAIChat, tests::completed},
+        common::config::OpenAIConfig,
+        llm::LLMChat,
+    };
     use axum::{
         Json, Router,
         body::Bytes,
         extract::State,
+        http::HeaderMap,
         routing::{get, post},
     };
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::{Value, json};
-    use std::collections::HashMap;
+    use std::{collections::HashMap, sync::atomic::Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     // Test-only RSA key generated for this module; never used by the application.
     const TEST_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
@@ -981,17 +1032,20 @@ jrO5NqXRRuF6G6Lqsiju11g=
     }
 
     #[derive(Default)]
-    struct MockData {
-        nonce: String,
+    pub(crate) struct MockData {
+        pub(crate) nonce: String,
         subject: String,
-        forms: Vec<HashMap<String, String>>,
+        pub(crate) forms: Vec<HashMap<String, String>>,
+        pub(crate) model_auth: Vec<String>,
+        pub(crate) message_auth: Vec<String>,
         exchange_error: bool,
         refresh_error: Option<(StatusCode, String)>,
         refresh_gate: Option<Arc<RefreshGate>>,
         refresh_id_token: bool,
+        omit_replacement: bool,
         jwks_unavailable: bool,
         limited_scope: bool,
-        revoked: bool,
+        pub(crate) revoked: bool,
     }
 
     #[derive(Default)]
@@ -1000,15 +1054,33 @@ jrO5NqXRRuF6G6Lqsiju11g=
         release: tokio::sync::Notify,
     }
 
-    struct MockOAuth {
-        auth: OpenAISubscription,
-        data: Arc<Mutex<MockData>>,
+    pub(crate) struct MockOAuth {
+        pub(crate) auth: OpenAISubscription,
+        pub(crate) data: Arc<Mutex<MockData>>,
+        pub(crate) base: String,
         task: tokio::task::JoinHandle<()>,
     }
 
     impl Drop for MockOAuth {
         fn drop(&mut self) {
             self.task.abort();
+        }
+    }
+
+    impl MemoryStore {
+        fn seeded(saved: &SavedAuth) -> Arc<Self> {
+            Arc::new(Self {
+                value: std::sync::Mutex::new(Some(serde_json::to_string(saved).unwrap())),
+                ..Self::default()
+            })
+        }
+
+        fn saved(&self) -> SavedAuth {
+            serde_json::from_str(self.value.lock().unwrap().as_deref().unwrap()).unwrap()
+        }
+
+        fn saved_tokens(&self) -> Tokens {
+            self.saved().registration.unwrap().tokens.unwrap()
         }
     }
 
@@ -1021,21 +1093,25 @@ jrO5NqXRRuF6G6Lqsiju11g=
         url.query_pairs().into_owned().collect()
     }
 
+    impl MockData {
+        async fn record_grant(&mut self, body: &[u8]) -> bool {
+            let form = form_pairs(body);
+            let refresh = form["grant_type"] == "refresh_token";
+            self.forms.push(form);
+            if refresh && let Some(gate) = &self.refresh_gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            refresh
+        }
+    }
+
     async fn token_handler(
         State(data): State<Arc<Mutex<MockData>>>,
         body: Bytes,
     ) -> (StatusCode, Json<Value>) {
-        let form = form_pairs(&body);
         let mut data = data.lock().await;
-        let refresh = form
-            .get("grant_type")
-            .is_some_and(|grant| grant == "refresh_token");
-        data.forms.push(form);
-        if refresh {
-            if let Some(gate) = &data.refresh_gate {
-                gate.entered.notify_one();
-                gate.release.notified().await;
-            }
+        if data.record_grant(&body).await {
             if let Some((status, error)) = &data.refresh_error {
                 return (
                     *status,
@@ -1044,6 +1120,9 @@ jrO5NqXRRuF6G6Lqsiju11g=
             }
             let mut response = json!({"access_token": "refreshed-access", "refresh_token": "rotated-refresh",
                 "token_type": "Bearer", "expires_in": 3600});
+            if data.omit_replacement {
+                response.as_object_mut().unwrap().remove("refresh_token");
+            }
             if data.refresh_id_token {
                 response["id_token"] = json!(sign(&claims(&data.nonce, &data.subject)));
             }
@@ -1070,7 +1149,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
     }
 
     impl MockOAuth {
-        async fn new() -> Self {
+        pub(crate) async fn new() -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let data = Arc::new(Mutex::new(MockData {
@@ -1081,6 +1160,33 @@ jrO5NqXRRuF6G6Lqsiju11g=
                 json!({"issuer": ISSUER, "revocation_endpoint": format!("{base}/revoke")});
             let router = Router::new()
                 .route("/token", post(token_handler))
+                .route(
+                    "/responses",
+                    post(
+                        |State(data): State<Arc<Mutex<MockData>>>, headers: HeaderMap| async move {
+                            data.lock()
+                                .await
+                                .model_auth
+                                .push(headers["authorization"].to_str().unwrap().to_owned());
+                            completed("fixture reply")
+                        },
+                    ),
+                )
+                .route(
+                    "/messages",
+                    post(
+                        |State(data): State<Arc<Mutex<MockData>>>, headers: HeaderMap| async move {
+                            data.lock()
+                                .await
+                                .message_auth
+                                .push(headers["authorization"].to_str().unwrap().to_owned());
+                            Json(
+                                json!({"type":"message","role":"assistant","stop_reason":"end_turn",
+                                "content":[{"type":"text","text":"fixture reply"}]}),
+                            )
+                        },
+                    ),
+                )
                 .route(
                     "/jwks",
                     get(|State(data): State<Arc<Mutex<MockData>>>| async move {
@@ -1132,11 +1238,16 @@ jrO5NqXRRuF6G6Lqsiju11g=
                     jwks: format!("{base}/jwks"),
                     discovery: format!("{base}/discovery"),
                 },
-                CredentialStore::Memory(std::sync::Mutex::new(None)),
+                CredentialStore::Memory(Arc::default()),
             )
             .await
             .unwrap();
-            Self { auth, data, task }
+            Self {
+                auth,
+                data,
+                base,
+                task,
+            }
         }
 
         async fn begin(&self) -> HashMap<String, String> {
@@ -1154,13 +1265,29 @@ jrO5NqXRRuF6G6Lqsiju11g=
             query
         }
 
-        async fn login(&self) -> HashMap<String, String> {
+        pub(crate) async fn login(&self) -> HashMap<String, String> {
             let query = self.begin().await;
             self.auth
                 .complete_login("test-code", &query["state"], Some("oaiapp_test"))
                 .await
                 .unwrap();
             query
+        }
+
+        pub(crate) async fn has_pending_login(&self) -> bool {
+            self.auth.inner.state.lock().await.pending.is_some()
+        }
+
+        pub(crate) async fn expire_login(&self) {
+            self.auth
+                .inner
+                .state
+                .lock()
+                .await
+                .pending
+                .as_mut()
+                .unwrap()
+                .created_at = Instant::now() - LOGIN_LIFETIME;
         }
 
         async fn expire(&self) {
@@ -1177,6 +1304,113 @@ jrO5NqXRRuF6G6Lqsiju11g=
                 .as_mut()
                 .unwrap()
                 .expires_at = 1;
+        }
+
+        async fn expired_store(&self) -> Arc<MemoryStore> {
+            self.login().await;
+            self.expire().await;
+            MemoryStore::seeded(&self.auth.inner.state.lock().await.saved)
+        }
+
+        fn store(&self) -> &Arc<MemoryStore> {
+            let CredentialStore::Memory(store) = &self.auth.inner.store else {
+                unreachable!()
+            };
+            store
+        }
+
+        async fn restore(&self, store: &Arc<MemoryStore>) -> Result<OpenAISubscription, AuthError> {
+            OpenAISubscription::with_store(
+                self.auth.inner.client.clone(),
+                self.auth.inner.endpoints.clone(),
+                CredentialStore::Memory(store.clone()),
+            )
+            .await
+        }
+
+        // Recreate the process-local cell from only the persisted record.
+        async fn restart_from(&self, store: &MemoryStore) -> OpenAISubscription {
+            self.restore(&MemoryStore::seeded(&store.saved()))
+                .await
+                .unwrap()
+        }
+
+        async fn chat(&self, store: &Arc<MemoryStore>) -> OpenAIChat {
+            OpenAIChat::new(
+                OpenAIConfig {
+                    model: Some("test-model".into()),
+                    preferred_auth: None,
+                    api_key: None,
+                },
+                OpenAIAuthentication::Subscription(self.restore(store).await.unwrap()),
+                Default::default(),
+            )
+            .unwrap()
+            .with_test_endpoint(format!("{}/responses", self.base))
+        }
+
+        async fn fail_writes_during_refresh(
+            &self,
+            auth: &OpenAISubscription,
+            store: &MemoryStore,
+        ) -> Result<String, AuthError> {
+            let gate = Arc::new(RefreshGate::default());
+            self.data.lock().await.refresh_gate = Some(gate.clone());
+            let outage = async {
+                tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+                    .await
+                    .unwrap();
+                assert!(store.saved().registration.unwrap().tokens.is_none());
+                store.fail_writes.store(true, Ordering::SeqCst);
+                gate.release.notify_one();
+            };
+            let (result, ()) = tokio::join!(auth.access_token(), outage);
+            self.data.lock().await.refresh_gate = None;
+            result
+        }
+
+        // Consume the whole request before closing so the client observes an
+        // incomplete HTTP body, not a connection reset while sending the grant.
+        async fn interrupted(
+            &self,
+            store: &Arc<MemoryStore>,
+            status: Option<StatusCode>,
+        ) -> OpenAISubscription {
+            let mut auth = self.restore(store).await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            Arc::get_mut(&mut auth.inner).unwrap().endpoints.token =
+                format!("http://{}/token", listener.local_addr().unwrap());
+            let data = self.data.clone();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.unwrap()];
+                reader.read_exact(&mut body).await.unwrap();
+                data.lock().await.record_grant(&body).await;
+                if let Some(status) = status {
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{{\"access_token\":"
+                    );
+                    reader
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                }
+                reader.get_mut().shutdown().await.unwrap();
+            });
+            auth
         }
     }
 
@@ -1288,15 +1522,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
         );
         assert_eq!(mock.auth.access_token().await.unwrap(), "first-access");
         let expired = mock.begin().await;
-        mock.auth
-            .inner
-            .state
-            .lock()
-            .await
-            .pending
-            .as_mut()
-            .unwrap()
-            .created_at = Instant::now() - LOGIN_LIFETIME;
+        mock.expire_login().await;
         assert_eq!(
             mock.auth.cancel_login(&expired["state"]).await,
             Err(AuthError::ExpiredLogin)
@@ -1337,10 +1563,135 @@ jrO5NqXRRuF6G6Lqsiju11g=
     }
 
     #[tokio::test]
+    async fn independent_clients_use_one_rotation_sequentially_and_concurrently() {
+        for concurrent in [false, true] {
+            let mock = MockOAuth::new().await;
+            let store = mock.expired_store().await;
+            let first = mock.chat(&store).await;
+            let second = mock.chat(&store).await;
+            let (a, b) = if concurrent {
+                let gate = Arc::new(RefreshGate::default());
+                mock.data.lock().await.refresh_gate = Some(gate.clone());
+                let start_second = async {
+                    gate.entered.notified().await;
+                    let request = second.invoke("second");
+                    tokio::pin!(request);
+                    assert!(futures_util::poll!(&mut request).is_pending());
+                    gate.release.notify_one();
+                    request.await
+                };
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(first.invoke("first"), start_second)
+                })
+                .await
+                .unwrap()
+            } else {
+                (first.invoke("first").await, second.invoke("second").await)
+            };
+            assert_eq!(a.unwrap(), "fixture reply");
+            assert_eq!(b.unwrap(), "fixture reply");
+            assert_eq!(
+                store.saved_tokens().refresh_token.as_deref(),
+                Some("rotated-refresh")
+            );
+            let fresh = mock.restart_from(&store).await;
+            assert_eq!(fresh.access_token().await.unwrap(), "refreshed-access");
+            let data = mock.data.lock().await;
+            assert_eq!(data.forms.len(), 2); // One sign-in, one rotation.
+            assert_eq!(data.forms[1]["grant_type"], "refresh_token");
+            assert_eq!(data.forms[1]["refresh_token"], "first-refresh");
+            assert_eq!(data.model_auth, ["Bearer refreshed-access"; 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_stores_are_isolated_and_failed_initialization_can_retry() {
+        let mock = MockOAuth::new().await;
+        let first = mock.expired_store().await;
+        let mut saved = first.saved();
+        let other_tokens = saved
+            .registration
+            .as_mut()
+            .unwrap()
+            .tokens
+            .as_mut()
+            .unwrap();
+        other_tokens.access_token = "other-access".into();
+        other_tokens.refresh_token = Some("other-refresh".into());
+        other_tokens.expires_at = unix_time().unwrap() + 3600;
+        let other = MemoryStore::seeded(&saved);
+        let valid = other.value.lock().unwrap().take();
+        saved.host_id.clear();
+        *other.value.lock().unwrap() = Some(serde_json::to_string(&saved).unwrap());
+        assert!(matches!(
+            mock.restore(&other).await,
+            Err(AuthError::StorageUnavailable)
+        ));
+        *other.value.lock().unwrap() = valid;
+        let one = mock.restore(&first).await.unwrap();
+        let two = mock.restore(&other).await.unwrap();
+        assert_eq!(one.access_token().await.unwrap(), "refreshed-access");
+        one.disconnect().await.unwrap();
+        assert_eq!(two.access_token().await.unwrap(), "other-access");
+        assert_eq!(
+            other.saved_tokens().refresh_token.as_deref(),
+            Some("other-refresh")
+        );
+        assert_eq!(mock.data.lock().await.forms.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_removal_prevents_the_grant_and_keeps_the_unspent_token_retryable() {
+        let mock = MockOAuth::new().await;
+        let store = mock.expired_store().await;
+        let first = mock.restore(&store).await.unwrap();
+        store.fail_writes.store(true, Ordering::SeqCst);
+        assert_eq!(
+            first.access_token().await,
+            Err(AuthError::StorageUnavailable)
+        );
+        assert_eq!(mock.data.lock().await.forms.len(), 1); // Sign-in only.
+        assert!(first.status().await.connected);
+        assert_eq!(
+            store.saved_tokens().refresh_token.as_deref(),
+            Some("first-refresh")
+        );
+        store.fail_writes.store(false, Ordering::SeqCst);
+        assert_eq!(first.access_token().await.unwrap(), "refreshed-access");
+        assert_eq!(mock.data.lock().await.forms.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_write_is_retried_before_another_client_uses_the_replacement() {
+        let mock = MockOAuth::new().await;
+        let store = mock.expired_store().await;
+        let first = mock.restore(&store).await.unwrap();
+        assert_eq!(
+            mock.fail_writes_during_refresh(&first, &store).await,
+            Err(AuthError::StorageUnavailable)
+        );
+        let restarted = mock.restart_from(&store).await;
+        assert_eq!(restarted.access_token().await, Err(AuthError::NotConnected));
+        let second = mock.restore(&store).await.unwrap();
+        assert_eq!(
+            second.access_token().await,
+            Err(AuthError::StorageUnavailable)
+        );
+        store.fail_writes.store(false, Ordering::SeqCst);
+        assert_eq!(second.access_token().await.unwrap(), "refreshed-access");
+        assert_eq!(
+            store.saved_tokens().refresh_token.as_deref(),
+            Some("rotated-refresh")
+        );
+        assert_eq!(mock.data.lock().await.forms.len(), 2);
+    }
+
+    #[tokio::test]
     async fn canceling_a_caller_does_not_interrupt_rotation_or_persistence() {
         let mock = MockOAuth::new().await;
         mock.login().await;
         mock.expire().await;
+        let peer = mock.restore(mock.store()).await.unwrap();
         let gate = Arc::new(RefreshGate::default());
         {
             let mut data = mock.data.lock().await;
@@ -1355,6 +1706,7 @@ jrO5NqXRRuF6G6Lqsiju11g=
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         gate.release.notify_one();
+        assert_eq!(peer.access_token().await.unwrap(), "refreshed-access");
         assert_eq!(mock.auth.access_token().await.unwrap(), "refreshed-access");
         assert_eq!(mock.data.lock().await.forms.len(), 2);
         let saved = mock.auth.inner.store.read().await.unwrap().unwrap();
@@ -1392,22 +1744,161 @@ jrO5NqXRRuF6G6Lqsiju11g=
     }
 
     #[tokio::test]
+    async fn truncated_success_prevents_replay_by_peers_and_restarts_even_during_a_write_outage() {
+        for fail_write in [false, true] {
+            let mock = MockOAuth::new().await;
+            let store = mock.expired_store().await;
+            let first = mock.interrupted(&store, Some(StatusCode::OK)).await;
+            let second = mock.restore(&store).await.unwrap();
+            let result = if fail_write {
+                mock.fail_writes_during_refresh(&first, &store).await
+            } else {
+                first.access_token().await
+            };
+            assert_eq!(result, Err(AuthError::SignInRequired));
+            assert!(!first.status().await.connected);
+            assert!(!second.status().await.connected);
+            let restarted = mock.restart_from(&store).await;
+            assert_eq!(restarted.access_token().await, Err(AuthError::NotConnected));
+            assert_eq!(second.access_token().await, Err(AuthError::NotConnected));
+            assert_eq!(first.access_token().await, Err(AuthError::NotConnected));
+            let registration = store.saved().registration.unwrap();
+            assert_eq!(registration.client_id, "oaiapp_test");
+            assert!(registration.tokens.is_none());
+            let data = mock.data.lock().await;
+            assert_eq!(data.forms.len(), 2);
+            assert_eq!(data.forms[1]["refresh_token"], "first-refresh");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_authorization_code_exchange_preserves_the_installed_session() {
+        let mock = MockOAuth::new().await;
+        mock.login().await;
+        let peer = mock.interrupted(mock.store(), Some(StatusCode::OK)).await;
+        let query = mock.begin().await;
+        assert_eq!(
+            peer.complete_login("new-code", &query["state"], None).await,
+            Err(AuthError::ProviderUnavailable)
+        );
+        assert!(!mock.has_pending_login().await);
+        assert_eq!(mock.auth.access_token().await.unwrap(), "first-access");
+        assert_eq!(
+            mock.store().saved_tokens().refresh_token.as_deref(),
+            Some("first-refresh")
+        );
+        assert_eq!(
+            mock.data.lock().await.forms[1]["grant_type"],
+            "authorization_code"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_response_missing_a_replacement_requires_sign_in_without_replay() {
+        let mock = MockOAuth::new().await;
+        let store = mock.expired_store().await;
+        let auth = mock.restore(&store).await.unwrap();
+        mock.data.lock().await.omit_replacement = true;
+        assert_eq!(auth.access_token().await, Err(AuthError::SignInRequired));
+        assert!(store.saved().registration.unwrap().tokens.is_none());
+        assert_eq!(auth.access_token().await, Err(AuthError::NotConnected));
+        assert_eq!(mock.data.lock().await.forms.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn interrupted_before_headers_or_during_a_temporary_error_allows_retry() {
+        for status in [None, Some(StatusCode::SERVICE_UNAVAILABLE)] {
+            let mock = MockOAuth::new().await;
+            let store = mock.expired_store().await;
+            let auth = mock.interrupted(&store, status).await;
+            assert_eq!(
+                auth.access_token().await,
+                Err(AuthError::ProviderUnavailable)
+            );
+            assert!(auth.status().await.connected);
+            assert_eq!(
+                store.saved_tokens().refresh_token.as_deref(),
+                Some("first-refresh")
+            );
+            let retry = mock.restart_from(&store).await;
+            assert_eq!(retry.access_token().await.unwrap(), "refreshed-access");
+            let data = mock.data.lock().await;
+            assert_eq!(data.forms.len(), 3);
+            assert_eq!(data.forms[1]["refresh_token"], "first-refresh");
+            assert_eq!(data.forms[2]["refresh_token"], "first-refresh");
+        }
+    }
+
+    #[tokio::test]
+    async fn temporary_failure_retries_persistence_before_resubmitting_an_unspent_token() {
+        let mock = MockOAuth::new().await;
+        let store = mock.expired_store().await;
+        let first = mock.restore(&store).await.unwrap();
+        mock.data.lock().await.refresh_error =
+            Some((StatusCode::SERVICE_UNAVAILABLE, "temporary".into()));
+        assert_eq!(
+            mock.fail_writes_during_refresh(&first, &store).await,
+            Err(AuthError::StorageUnavailable)
+        );
+        let peer = mock.restore(&store).await.unwrap();
+        assert!(peer.status().await.connected);
+        assert!(store.saved().registration.unwrap().tokens.is_none());
+        mock.data.lock().await.refresh_error = None;
+        assert_eq!(
+            peer.access_token().await,
+            Err(AuthError::StorageUnavailable)
+        );
+        assert_eq!(mock.data.lock().await.forms.len(), 2);
+        store.fail_writes.store(false, Ordering::SeqCst);
+        assert_eq!(peer.access_token().await.unwrap(), "refreshed-access");
+        let data = mock.data.lock().await;
+        assert_eq!(data.forms.len(), 3);
+        assert_eq!(data.forms[2]["refresh_token"], "first-refresh");
+        assert_eq!(
+            store.saved_tokens().refresh_token.as_deref(),
+            Some("rotated-refresh")
+        );
+    }
+
+    #[tokio::test]
     async fn temporary_refresh_errors_preserve_credentials_but_revocation_clears_them() {
         let mock = MockOAuth::new().await;
         mock.login().await;
         mock.expire().await;
-        mock.data.lock().await.refresh_error =
-            Some((StatusCode::SERVICE_UNAVAILABLE, "temporary".to_owned()));
-        assert_eq!(
-            mock.auth.access_token().await,
-            Err(AuthError::ProviderUnavailable)
-        );
-        assert!(mock.auth.status().await.connected);
+        for failure in [
+            (StatusCode::SERVICE_UNAVAILABLE, "temporary".to_owned()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "x".repeat(MAX_RESPONSE_BYTES),
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "x".repeat(MAX_RESPONSE_BYTES),
+            ),
+        ] {
+            mock.data.lock().await.refresh_error = Some(failure);
+            assert_eq!(
+                mock.auth.access_token().await,
+                Err(AuthError::ProviderUnavailable)
+            );
+            assert!(mock.auth.status().await.connected);
+            assert_eq!(
+                mock.store().saved_tokens().refresh_token.as_deref(),
+                Some("first-refresh")
+            );
+        }
+        mock.data.lock().await.refresh_error = None;
+        assert_eq!(mock.auth.access_token().await.unwrap(), "refreshed-access");
+        mock.expire().await;
         mock.data.lock().await.refresh_error =
             Some((StatusCode::BAD_REQUEST, "refresh_token_reused".to_owned()));
         assert_eq!(
             mock.auth.access_token().await,
             Err(AuthError::SignInRequired)
+        );
+        assert_eq!(
+            mock.data.lock().await.forms.last().unwrap()["refresh_token"],
+            "rotated-refresh"
         );
         assert!(!mock.auth.status().await.connected);
         let query = mock.begin().await;
@@ -1429,7 +1920,9 @@ jrO5NqXRRuF6G6Lqsiju11g=
         let status_json = serde_json::to_string(&status).unwrap();
         assert!(!status_json.contains("token"));
         assert!(!status_json.contains("first-access"));
-        assert_eq!(mock.begin().await["prompt"], "consent");
+        let returning = mock.begin().await;
+        assert_eq!(returning["prompt"], "consent");
+        assert!(!returning.contains_key("id_token_hint"));
     }
 
     #[test]

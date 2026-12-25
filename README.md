@@ -2,12 +2,13 @@
 
 Tachikoma is a personal AI agent.
 
-The current implementation is a standalone Rust process serving a local Hello world page. Agent capabilities will be developed step by step.
+The Rust server provides a local setup page where you choose a provider and billing method and send independent text prompts.
 
 ## Prerequisites
 
 - Install Rust through [rustup](https://rustup.rs/), including the native build tools required for your platform. On macOS, install the Xcode Command Line Tools with `xcode-select --install` if needed.
 - Install [Node.js 24 LTS](https://nodejs.org/en/download), which includes npm. npm runs the root commands; the server itself is a Rust executable.
+- For the web app, start Docker Engine or Docker Desktop and use a private interactive terminal. See the [Docker startup prerequisite](core/README.md#docker-startup-prerequisite).
 
 From the repository root, run:
 
@@ -19,13 +20,17 @@ The checked-in `rust-toolchain.toml` selects Rust **1.98.1** and installs its mi
 
 ## Run locally
 
-From the repository root:
+To send prompts, [configure a model and credentials](core/README.md#local-setup-page) for the provider you want to use. You can open setup without credentials. From a private terminal at the repository root, run
 
 ```sh
 npm run dev
 ```
 
-Open **http://127.0.0.1:3000/**. The server prints its URL after binding successfully. Stop it with **Ctrl+C**.
+1. Wait for the Docker check and the listening message. Core displays an **unlock code** directly on your terminal. Keep the code private. On macOS and Linux, leave standard input attached to the writable controlling terminal. On Windows, keep the console attached. Core exits if it cannot display the code privately.
+2. Open the printed address, normally **http://127.0.0.1:3000/**. Enter the code in **Unlock code** and select **Unlock**. Never put the code in a URL or command line.
+3. Choose a connection and verify the model before pressing **Invoke**. API keys use separately billed API access. ChatGPT subscription requests never switch to API-key billing.
+
+The tab can stay unlocked across reloads and ChatGPT sign-in. If prompted again, use the same code while that server is running. **Ctrl+C** stops core. Restarting invalidates the code and browser sessions and gives you a new code. Your saved subscription remains in the OS credential store until you disconnect or need to sign in again.
 
 Use a different port on macOS or Linux:
 
@@ -43,7 +48,7 @@ To inspect the response from another terminal:
 curl -i http://127.0.0.1:3000/
 ```
 
-Expect HTTP `200`, `Content-Type: text/html; charset=utf-8`, and a page containing `<title>Tachikoma</title>` and `<h1>Hello world</h1>`.
+Expect HTTP `200`, `Content-Type: text/html; charset=utf-8`, and the **Unlock Tachikoma** form. A request to `/api/status` without an authorized session returns HTTP `403`.
 
 To build and launch the standalone executable:
 
@@ -52,7 +57,7 @@ npm run build
 ./target/release/tachikoma-core
 ```
 
-The HTML is embedded in the executable at compile time, so the binary can run from any working directory without a separate assets folder. After editing `core/web/index.html`, stop and restart `npm run dev`, or rebuild the release executable, to include the changes. There is no automatic reload yet.
+The HTML, CSS and JavaScript are embedded at compile time. After editing `core/web/`, restart `npm run dev` or rebuild the release executable and unlock with the new code.
 
 ## Project organization
 
@@ -88,8 +93,10 @@ Terminal                         core process
    | npm run dev                      |
    +--------------------------------->|
    |                        Config::from_env() -> validated settings
+   |                        check local Docker and approved image
    |                        config.bind_addr() -> local address
    |                        bind 127.0.0.1:port
+   |<----------------------- display private unlock code
    |<----------------------- print listening URL
                                       |
 Browser                               |
@@ -97,6 +104,10 @@ Browser                               |
    +--------------------------------->|
    |                        router -> index()
    |<----------------------- 200 + embedded HTML
+   | GET /api/session with unlock code in header
+   |<----------------------- launch session
+   | GET /api/status with session in header
+   |<----------------------- settings and CSRF token
 ```
 
 ## Models and functions
@@ -115,11 +126,11 @@ Browser                               |
 
 | Function | Responsibility |
 | --- | --- |
-| `async main() -> io::Result<()>` | Load configuration once, bind the listener, print the URL, and serve |
+| `tachikoma_core::serve()` | Load configuration, check Docker, bind the listener, deliver the unlock code and serve |
 | `Config::from_env() -> io::Result<Self>` | Read `TACHIKOMA_PORT`, validate it, and construct the settings |
 | `Config::bind_addr(&self) -> SocketAddr` | Combine IPv4 loopback (`127.0.0.1`) with the configured port |
 | `parse_port(value: Option<&str>) -> io::Result<u16>` | Apply the default or validate an explicit port; private to the config module and independent of the environment |
-| `pub(crate) build_router() -> Router` | Register `GET /` for startup and route testing |
+| `web::build_router` | Register the public assets, session exchange, protected account routes and OAuth callback |
 | `async index() -> Html<&'static str>` | Return embedded HTML; private to the web module |
 
 Ctrl+C uses the operating system's normal process termination behavior. There is no custom shutdown handler.
@@ -136,24 +147,20 @@ Run these commands from the repository root:
 | `npm run lint` | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | `npm run fmt` | `cargo fmt --all` |
 | `npm run fmt:check` | `cargo fmt --all -- --check` |
-| `npm test` | `cargo test --workspace --locked` |
+| `npm test` | `cargo test --workspace --locked && node --test core/tests/web_app.test.mjs` |
 
 `--locked` requires Cargo to use the committed dependency resolution without changing it. `npm run fmt` reformats the Rust source; `npm run fmt:check` checks formatting without editing it.
 
-The focused tests provide confidence in two observable contracts:
-
-- The route test invokes the router without opening a TCP socket and checks status `200`, the HTML content type, the Tachikoma page title, and the Hello world heading.
-- The table-driven port test in `common/config.rs` checks the default, accepted values including both bounds, and invalid inputs. It does not change global environment variables.
-
-Tests live beside the corresponding functions under `#[cfg(test)]`. Run them with `npm test`. To perform the same checks as CI:
+The Rust tests use local fixtures for session checks, provider selection and subscription rotation. The Node tests run the shipped JavaScript through unlock, invocation, sign-in and disconnect. Run the workspace checks from the repository root.
 
 ```sh
 npm run fmt:check
+npm run check
 npm run lint
 npm test
 ```
 
-GitHub Actions runs these checks in one Ubuntu job on pushes and pull requests, with read-only repository permissions. It uses Node 24 and the Rust toolchain selected by `rust-toolchain.toml`; npm caching is disabled because there are no npm dependencies.
+GitHub Actions runs `npm run fmt:check`, `npm run lint` and `npm test` in one Ubuntu job on pushes and pull requests. The standalone `npm run check` is an additional local check. The job uses read-only repository permissions, Node 24 and the Rust toolchain selected by `rust-toolchain.toml`. npm caching is disabled because there are no npm dependencies.
 
 ## Future direction
 

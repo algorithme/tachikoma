@@ -41,6 +41,12 @@ pub struct OpenAIChat {
 }
 
 impl OpenAIChat {
+    #[cfg(test)]
+    pub(crate) fn with_test_endpoint(mut self, endpoint: String) -> Self {
+        self.endpoint = endpoint;
+        self
+    }
+
     /// Replace the bundled model capability file, e.g. with one loaded by
     /// [`ModelCapabilities::from_file`].
     pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
@@ -490,7 +496,7 @@ fn completed_response(response: &Value) -> Result<LLMResponse, LLMError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         sync::{
             Arc,
@@ -519,7 +525,7 @@ mod tests {
         }
     }
 
-    fn completed(text: &str) -> String {
+    pub(crate) fn completed(text: &str) -> String {
         format!(
             "data: {}\n\n",
             json!({"type":"response.completed", "response": {
