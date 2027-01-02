@@ -55,7 +55,9 @@ serve() -> configuration -> local Docker connection + API negotiation
                                 |             |
                                 +---- verify image
                                           |
-                                  bind HTTP / ready
+                                  bind HTTP
+                                          |
+                           display private unlock code / ready
 
 Any prerequisite failure -> actionable error / exit before HTTP
 ```
@@ -434,9 +436,11 @@ All three existing connection modes support structured agent calls:
 | Anthropic API key | `AnthropicChat::new(AnthropicConfig, RetryConfig)` |
 
 Clients are in `tachikoma_core::clients::llm::{openai_client, anthropic_client}`;
-configuration types are exported from the crate root. The subscription constructor
-restores saved authorization from the OS credential store. Use the setup page for
-initial sign-in. It does not fall back to API billing.
+configuration types are exported from the crate root. The first subscription
+client restores authorization from the OS credential store. Independently
+constructed clients in the same process share the current registration and
+serialize token refresh, sign-in and disconnect. Use the setup page for initial
+sign-in. Subscription requests never fall back to API billing.
 
 `LLMChat::complete` takes a system prompt, caller-owned history and tool definitions.
 Adapters retain original assistant content for replay: OpenAI response items,
@@ -581,28 +585,52 @@ If the model returns without a tool call, the example prints its actual text
 (or `<no text>`) before reporting `Unsatisfactory` and exiting with failure.
 Use `--debug` below to inspect the instructions, advertised tools and response.
 
-To run the provider setup page and its prompt form (text only; images are
-available through the library and `basic_agent`):
+### Local setup page
 
-Configure the models you intend to use, then run from the workspace:
+The web form accepts text. Images are available through the library and
+`basic_agent`. Start Docker and use a private interactive terminal at the
+workspace root. Configure only the models you intend to use, then start core.
 
 ```sh
 export TACHIKOMA_OPENAI_MODEL="<model-available-to-your-openai-account>"
 export TACHIKOMA_ANTHROPIC_MODEL="<model-available-to-your-anthropic-account>"
-cargo run -p tachikoma-core
+cargo run --locked -p tachikoma-core
 ```
 
-Open the `http://127.0.0.1:3000/` address printed by core and choose a connection.
-Configure only the providers you need. No model or billing method is selected
-implicitly. Changing an environment setting requires restarting core.
+After binding, core displays an unlock code directly on the terminal. Keep it
+private and avoid shared or recorded terminals. On Linux and macOS, standard
+input must be attached to the writable controlling terminal. Windows requires
+an attached console. Startup fails if core cannot deliver the code. Unattended
+startup without a terminal is unsupported.
+
+1. Open the exact address printed by core (default `http://127.0.0.1:3000/`).
+2. Enter the code in **Unlock code** and press **Unlock**. Keep the code out
+   of URLs, shell commands and logs.
+3. Check the connection, model and billing method before pressing **Invoke**.
+   Changing an environment setting requires restarting core.
+
+The page clears the code field after submission. It keeps the resulting session
+in this tab's `sessionStorage` so reloads and the sign-in return can reuse it.
+With storage blocked, unlock again after navigation. Use the same code for
+another tab while core is running. Restarting core invalidates every browser
+session and generates a new code. This is separate from subscription sign-in.
 
 For API-key access, supply `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in core's
 environment before launch. Keys are never entered into or returned to the web
 page. API usage is billed separately from a ChatGPT or Claude subscription.
 
-For OpenAI subscription access, choose **OpenAI — ChatGPT subscription** and
+For OpenAI subscription access, choose **OpenAI · ChatGPT subscription** and
 **Continue with ChatGPT**. The browser completes OpenAI's native authorization
-flow and returns to core. An available API key is never used as a fallback.
+flow and returns to core. Check the connected account before invoking.
+**Disconnect** removes the subscription tokens and leaves the local tab unlocked.
+
+Before refreshing, core removes the saved tokens while keeping the registration.
+If that write fails, core sends no refresh request. Unlock the credential store
+and retry. For a temporary provider outage, core restores the tokens for another
+attempt. If the replacement cannot be read or verified, choose **Continue with
+ChatGPT** to sign in again. You may also need to sign in again if core stops
+before it can save the replacement. Subscription requests never switch to
+API-key billing.
 
 ## Logging
 
@@ -732,9 +760,13 @@ disconnect, so subsequent sign-ins return to that identity. A working OS
 credential store is required for subscription access; API-key access remains
 available without it. On Linux this requires a Secret Service implementation.
 
-The server binds only to `127.0.0.1`, checks the exact host, and protects browser
-POST actions with same-origin and CSRF checks. Credentials and provider error
-bodies are excluded from UI responses and logs. OpenAI requests use
+The server binds only to `127.0.0.1` and checks the exact Host. The page sends the
+unlock code to `GET /api/session` in a header. Status and account actions require
+the separate session header. POSTs also require the exact Origin and CSRF token.
+Local API requests use the `same-origin` referrer policy and reject redirects.
+External navigation sends no referrer. The OAuth callback verifies an owner-started
+attempt using single-use state and PKCE and grants no browser session. Provider
+credentials and error bodies stay out of UI responses and logs. OpenAI requests use
 `store: false`; prompts and agent history are still sent to the chosen provider and
 subject to its data policies. Agent history is held in memory, with no disk
 persistence, automatic size limit or compression. Clear history explicitly when
@@ -747,14 +779,20 @@ nonsecret connection preference.
 
 ## Verification
 
+Run these checks from the workspace root.
+
 ```sh
-cargo test -p tachikoma-core
-cargo clippy -p tachikoma-core --all-targets -- -D warnings
-cargo fmt --all -- --check
+npm run fmt:check
+npm run check
+npm run lint
+npm test
 ```
 
-Tests use scripted LLMs, local HTTP servers, fake API keys, test JWTs, and in-memory
-credential storage. They cover tool correction, final-tool exclusivity, turn
+`npm test` runs the locked Rust workspace tests and the shipped browser script
+with Node's test runner. Run `node --test core/tests/web_app.test.mjs` to check
+the browser script alone. The tests use scripted LLMs, local HTTP servers, fake
+API keys, test JWTs and in-memory credential storage. They cover owner access,
+OAuth, refresh rotation, tool correction, final-tool exclusivity, turn
 limits, concurrent completion order, interruption and retained history, provider
 replay, resource loading and schema validation. Documentation examples are compiled
 without execution. Tests do not call provider services or use your OS-stored

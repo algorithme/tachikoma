@@ -6,37 +6,80 @@ const allowedConnections = new Set(["openai_api_key", "openai_subscription", "an
 let settings = null;
 let busy = false;
 let ready = false;
+let session = null;
+try { session = sessionStorage.getItem("tachikoma.session"); } catch { /* Unlock again if storage is unavailable. */ }
+let loginResult = new URLSearchParams(window.location.search).get("login");
+if (loginResult) history.replaceState(null, "", "/");
+
+function setSession(value) {
+  session = value;
+  try {
+    if (value) sessionStorage.setItem("tachikoma.session", value);
+    else sessionStorage.removeItem("tachikoma.session");
+  } catch { /* The session still works in memory until navigation. */ }
+}
 
 function message(text, isError = false) {
-  byId("message").textContent = text;
-  byId("message").classList.toggle("error", isError);
+  const target = byId(settings ? "message" : "unlock-message");
+  target.textContent = text;
+  target.classList.toggle("error", isError);
 }
 
 function rememberConnection() {
   try { localStorage.setItem("tachikoma.connection", connection.value); } catch { /* Storage is optional. */ }
 }
 
-async function api(path, body) {
-  const options = { cache: "no-store", credentials: "omit" };
+async function api(path, { bootstrap, body } = {}) {
+  const options = {
+    cache: "no-store",
+    credentials: "omit",
+    referrerPolicy: "same-origin",
+    redirect: "error",
+    headers: bootstrap !== undefined
+      ? { "X-Tachikoma-Bootstrap": bootstrap }
+      : { "X-Tachikoma-Session": session },
+  };
   if (body !== undefined) {
     options.method = "POST";
-    options.headers = { "Content-Type": "application/json", "X-CSRF-Token": settings.csrf_token };
+    options.headers["Content-Type"] = "application/json";
+    options.headers["X-CSRF-Token"] = settings.csrf_token;
     options.body = JSON.stringify(body);
   }
   const response = await fetch(path, options);
+  if (response.status === 403) {
+    setSession(null);
+    settings = null;
+    throw new Error("Access denied. Enter the current unlock code from the terminal running core.");
+  }
   let result;
   try { result = await response.json(); } catch { throw new Error("The local server returned an unexpected response. Reload the page and try again."); }
-  if (!response.ok) throw new Error(result.error || "The request could not be completed. Reload the page and try again.");
+  if (!response.ok) {
+    const error = new Error(result.error || "The request could not be completed. Reload the page and try again.");
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
 function render() {
   ready = false;
+  byId("unlock-section").hidden = Boolean(settings);
+  byId("bootstrap").disabled = busy;
+  byId("unlock").disabled = busy;
+  byId("connection-section").hidden = !settings;
+  byId("prompt-section").hidden = !settings;
   connection.disabled = busy || !settings;
-  byId("login").disabled = busy;
-  byId("disconnect").disabled = busy;
+  byId("login").disabled = busy || !settings;
+  byId("disconnect").disabled = busy || !settings;
   byId("subscription-actions").hidden = connection.value !== "openai_subscription";
-  if (!settings) { byId("invoke").disabled = true; return; }
+  if (!settings) {
+    byId("invoke").disabled = true;
+    byId("configuration").textContent = "";
+    byId("message").textContent = "";
+    byId("response").textContent = "";
+    byId("response-section").hidden = true;
+    return;
+  }
 
   const selected = connection.value;
   let details = "Choose a provider and authentication method to continue.";
@@ -86,22 +129,31 @@ byId("prompt-form").addEventListener("submit", async (event) => {
   byId("response").textContent = "";
   byId("response-section").hidden = true;
   try {
-    const result = await api("/api/invoke", { connection: connection.value, prompt: byId("prompt").value });
+    const result = await api("/api/invoke", { body: { connection: connection.value, prompt: byId("prompt").value } });
     byId("response").textContent = result.text;
     byId("response-section").hidden = false;
     message("Response received.");
-  } catch (error) { message(error.message, true); }
-  finally { busy = false; render(); }
+  } catch (error) {
+    if (error.status === 401 && connection.value === "openai_subscription") {
+      try { settings = await api("/api/status"); }
+      catch (statusError) {
+        if (!session) return message(statusError.message, true);
+        settings.openai.subscription = null;
+        settings.openai.subscription_error = "Reload this page to check the connection status.";
+      }
+    }
+    message(error.message, true);
+  } finally { busy = false; render(); }
 });
 
 byId("login").addEventListener("click", async () => {
-  if (busy) return;
+  if (busy || !settings) return;
   busy = true;
   rememberConnection();
   render();
   message("Opening ChatGPT sign-in…");
   try {
-    const result = await api("/api/openai/login", {});
+    const result = await api("/api/openai/login", { body: {} });
     const destination = new URL(result.url);
     if (destination.protocol !== "https:" || destination.hostname !== "auth.openai.com") throw new Error("The sign-in destination could not be verified.");
     window.location.assign(destination.href);
@@ -109,37 +161,54 @@ byId("login").addEventListener("click", async () => {
 });
 
 byId("disconnect").addEventListener("click", async () => {
-  if (busy) return;
+  if (busy || !settings) return;
   busy = true;
   render();
   let notice = "Disconnected from the ChatGPT subscription.";
   let failed = false;
-  try { await api("/api/openai/disconnect", {}); }
+  try { await api("/api/openai/disconnect", { body: {} }); }
   catch (error) { notice = error.message; failed = true; }
-  try { settings = await api("/api/status"); }
-  catch { notice += " Reload this page to check the connection status."; failed = true; }
+  if (session) {
+    try { settings = await api("/api/status"); }
+    catch (error) { notice = session ? notice + " Reload this page to check the connection status." : error.message; failed = true; }
+  }
   busy = false;
   render();
   message(notice, failed);
 });
 
-async function initialize() {
-  const loginResult = new URLSearchParams(window.location.search).get("login");
-  if (loginResult) history.replaceState(null, "", "/");
+byId("unlock-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const bootstrap = byId("bootstrap").value.trim();
+  byId("bootstrap").value = "";
+  if (!busy && !settings && bootstrap) return initialize(bootstrap);
+});
+
+async function initialize(bootstrap) {
+  busy = true;
+  render();
+  message("");
   try {
+    if (bootstrap) {
+      const result = await api("/api/session", { bootstrap });
+      setSession(result.session);
+    }
     settings = await api("/api/status");
     let saved;
     try { saved = localStorage.getItem("tachikoma.connection"); } catch { /* Storage is optional. */ }
     const preferred = settings.preferred_connection || saved;
     if (allowedConnections.has(preferred)) connection.value = preferred;
     if (loginResult) connection.value = "openai_subscription";
-    render();
     if (loginResult === "complete") message("ChatGPT sign-in completed. Check your connection below before invoking.");
     if (loginResult === "failed") message("ChatGPT sign-in was not completed. Try connecting again.", true);
+    loginResult = null;
   } catch (error) {
-    byId("configuration").textContent = "Connection settings could not be loaded. Check that core is running, then reload this page.";
     message(error.message, true);
+  } finally {
+    busy = false;
+    render();
   }
 }
 
-initialize();
+if (session) initialize();
+else render();
